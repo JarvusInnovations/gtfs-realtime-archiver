@@ -391,3 +391,40 @@ agencies:
         url: https://ridetime.greaterdaytonrta.org/gtfsrt/trips
       - feed_type: service_alerts
         url: https://ridetime.greaterdaytonrta.org/gtfsrt/alerts
+
+  # id is disambiguated: "DDOT" is also Washington DC's District Department of
+  # Transportation. This is Detroit (agency_id 20 in the schedule zip).
+  # RT endpoints are undocumented first-party (Clever Devices BusTime paths on
+  # the myddotbus.com rider tracker, unauthenticated)
+  - id: ddot-detroit
+    name: Detroit Department of Transportation
+    schedule_url: https://www.detroitmi.gov/Portals/0/docs/deptoftransportation/pdfs/ddot_gtfs.zip
+    feeds:
+      - feed_type: vehicle_positions
+        url: https://www.myddotbus.com/gtfsrt/vehicles
+      - feed_type: trip_updates
+        url: https://www.myddotbus.com/gtfsrt/trips
+      - feed_type: service_alerts
+        url: https://www.myddotbus.com/gtfsrt/alerts
+
+  # id is disambiguated by city ("CTA" is a common transit acronym). This is
+  # Chicago (agency_id 50066 in the schedule zip). Official first-party feeds
+  # listed at https://transitdata.transitchicago.com/; one unified feed set
+  # covers bus + 'L' rail (no per-mode split). Key-gated: a request with a
+  # missing key returns HTTP 200 with an XML error body, not protobuf, so a
+  # bad key does not surface as an HTTP error.
+  # Signup: https://www.transitchicago.com/developers/gtfsrealtimeapply/
+  - id: cta-chicago
+    name: Chicago Transit Authority
+    schedule_url: https://www.transitchicago.com/downloads/sch_data/google_transit.zip
+    auth:
+      type: query
+      secret_name: cta-chicago-api-key
+      key: key
+    feeds:
+      - feed_type: vehicle_positions
+        url: https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb
+      - feed_type: trip_updates
+        url: https://transitdata.transitchicago.com/GtfsRealtime/TripUpdates.pb
+      - feed_type: service_alerts
+        url: https://transitdata.transitchicago.com/GtfsRealtime/ServiceAlerts.pb

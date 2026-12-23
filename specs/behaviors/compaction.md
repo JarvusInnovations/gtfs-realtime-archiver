@@ -13,8 +13,9 @@ normalization happens at this layer.
 `src/dagster_pipeline/defs/assets/compaction.py` (extraction and writing),
 `schemas.py` (authoritative column registry), `partitions.py` / `schedules.py`
 / `sensors.py` (orchestration — see
-[architecture.md](../architecture.md#orchestration-model-dagster)), and the
-field-coverage manifest tests (`tests/dagster/test_field_coverage.py`).
+[architecture.md](../architecture.md#orchestration-model-dagster)), the
+field-coverage manifest tests (`tests/dagster/test_field_coverage.py`), and
+the completeness audit in `inventory.py` (`tests/dagster/test_inventory.py`).
 
 ## Inputs and processing
 
@@ -54,6 +55,58 @@ field-coverage manifest tests (`tests/dagster/test_field_coverage.py`).
   success with zero records, existing parquet left untouched. A lifecycle
   expiry must never destroy derived data
   ([principle](../principles.md#derived-data-outlives-raw)).
+
+## Completeness audit (missing partitions)
+
+Every (feed type, UTC date, feed) whose raw protobufs include a **contentful**
+`.pb` has a parquet partition, or the gap is reported. The rule belongs to
+compaction because it is a property of compaction's output; the
+`bucket_inventory` asset is where it is checked, because that asset already
+runs daily after compaction and scans the parquet bucket (see
+[architecture.md](../architecture.md#orchestration-model-dagster)).
+
+- **Contentful**: a `.pb` larger than `HEADER_ONLY_MAX_BYTES` (20 bytes). An
+  empty `FeedMessage` with only a header is ~15 bytes, and the smallest
+  message carrying one entity is ~21 bytes.
+- **Header-only days are not gaps.** A (feed type, date, feed) whose raws are
+  all at or below `HEADER_ONLY_MAX_BYTES` has no records, so compaction
+  correctly writes no file (see the zero-record rule above). It is never
+  reported.
+- **Has a partition**: at least one of the compaction asset's output tables
+  wrote `{table}/date=…/base64url=…/data.parquet` for that date and feed. For
+  `trip_updates` raws that is any of `trip_updates`, `trip_modifications`,
+  `shapes`, `stops` (one multi-asset writes all four).
+- **Class `missing`**: contentful raws, no partition, and the largest raw
+  object is over `SUSPECT_MAX_BYTES` (1 KB). Real data was probably dropped;
+  re-materializing the partition recovers it while raw is within retention.
+- **Class `suspect`**: contentful raws, no partition, and every raw object is
+  at or below `SUSPECT_MAX_BYTES`. These are almost always vendor error bodies
+  served with HTTP 200 (a 41-byte `ERROR: no connectivity to BusTime server!`,
+  an HTML not-found page of a few hundred bytes) that fail to parse. They are
+  reported for a person to look at, not counted as data loss.
+- **Window**: the audit covers the trailing `MISSING_PARTITION_WINDOW_DAYS`
+  (default 7, configurable per run up to `MISSING_PARTITION_WINDOW_MAX_DAYS`,
+  31) complete UTC days. It never sweeps the full raw retention, which is far
+  too many objects to list daily. The newest day audited is one whose daily
+  compaction schedule (02:00 UTC the next day) fired at least
+  `COMPACTION_GRACE` (24 hours) earlier, so a run still in progress on a busy
+  feed is not reported as missing. Today is never audited.
+- **Cost**: listing only. The audit reads object names and sizes from paged
+  `{feed_type}/date=…/hour=…/` prefix listings (`.pb` only) and the parquet
+  bucket's `{table}/date=…/` prefixes. It downloads nothing and does not list
+  per feed.
+- **Reporting**: each reported partition carries its feed type, date, decoded
+  feed URL, the Dagster partition key (`{date}|{url_to_partition_key(url)}`),
+  the asset(s) to re-materialize, its contentful count, its largest object
+  size, and its class. The list is `bucket_inventory` materialization
+  metadata (`missing_partitions`), not a published artifact. The
+  `no_missing_partitions` asset check on `bucket_inventory` fails at ERROR
+  severity when any `missing` partition exists and at WARN severity when only
+  `suspect` ones do.
+
+Continuous per-run recording of compaction outcomes (a manifest per
+partition) is separate, later work (#92); this audit is the after-the-fact
+detector until then.
 
 ## Tables and grain
 
