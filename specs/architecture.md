@@ -65,7 +65,10 @@ agencies.yaml (Secret Manager) ──▶ feeds_metadata ──▶ feeds.parquet 
   the novelty path.
 - **Inventory**: `inventory_job` (feeds_metadata → bucket_inventory) runs daily
   at 04:00 UTC, rebuilding `feeds.parquet`, `inventory.json`, and
-  `schedules.json` from a full bucket scan.
+  `schedules.json` from a full bucket scan. The same asset audits a trailing
+  window of the raw bucket for partitions compaction should have written and
+  did not, and reports them through the `no_missing_partitions` asset check
+  ([compaction.md](behaviors/compaction.md#completeness-audit-missing-partitions)).
 - **GTFS Schedule**: `gtfs_schedule_check` runs daily at 05:00 UTC; a sensor
   triggers `gtfs_schedule_ingest` runs (partitioned by schedule URL, same
   stripped-URL key format) only for URLs whose feed fingerprint is new.
