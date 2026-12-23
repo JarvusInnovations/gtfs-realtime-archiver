@@ -1,10 +1,11 @@
 ---
-status: in-progress
+status: done
 depends: []
 specs:
   - specs/behaviors/compaction.md
   - specs/architecture.md
 issues: [77]
+pr: 121
 ---
 
 # Plan: Missing-partition check on `bucket_inventory`
@@ -81,20 +82,20 @@ through a Dagster asset check so a gap is noticed without an ad-hoc sweep.
 
 ## Validation
 
-- [ ] Spec rule added to `specs/behaviors/compaction.md` with named constants;
+- [x] Spec rule added to `specs/behaviors/compaction.md` with named constants;
       architecture points at it
-- [ ] Tests: header-only day not reported; contentful without parquet is
+- [x] Tests: header-only day not reported; contentful without parquet is
       `missing`; error-body-sized without parquet is `suspect`; parquet present
       (including a sibling multi-asset table for trip_updates) not reported;
       partition key for https and http feeds; trailing window bounds
-- [ ] Asset check yields ERROR for `missing`, WARN for `suspect-only`, pass
+- [x] Asset check yields ERROR for `missing`, WARN for `suspect-only`, pass
       when clean (tested by materializing the asset against fakes)
-- [ ] `inventory.json` shape unchanged
-- [ ] `uv run ruff check src/ tests/`, `uv run ruff format --check src/ tests/`,
+- [x] `inventory.json` shape unchanged
+- [x] `uv run ruff check src/ tests/`, `uv run ruff format --check src/ tests/`,
       `uv run mypy src/`, `uv run dg check defs`, `uv run pytest tests/` all pass
-- [ ] Backfill procedure documented; no `~http://` key example remains in the
+- [x] Backfill procedure documented; no `~http://` key example remains in the
       repo's docs
-- [ ] A read-only listing against the real raw bucket confirms the
+- [x] A read-only listing against the real raw bucket confirms the
       `match_glob="**.pb"` listing returns only `.pb` objects with sizes
 
 ## Risks / unknowns
@@ -111,4 +112,32 @@ through a Dagster asset check so a gap is noticed without an ad-hoc sweep.
 
 ## Notes
 
+- **Measured listing cost** (read-only, real buckets): 2026-12-15..21 (7
+  days, all three feed types) listed 1.79M `.pb` objects over 504 hour
+  prefixes in 36 s with 16 threads. It found no `missing` and two `suspect`
+  (BusTime 41-byte alerts bodies on 2026-12-16), so the check will WARN on
+  its first run. A one-day run for 2026-09-05 reported the known
+  trip_updates gap as `missing` (`2026-09-05|gtfsrt.prod.obanyc.com/tripUpdates`,
+  2,882 contentful files, largest 2.4 MB), which validates the detector
+  against a real gap.
+- **The `~http://` key example** appears only in the issue text, never in
+  the repo's docs; nothing needed correcting. The new backfill section states
+  the `~host/path` form explicitly.
+- **Check placement.** The check is declared on the asset (`check_specs`) and
+  yielded alongside the materialization, not a separate `@asset_check` that
+  would rescan or read back the last materialization's metadata. Its result
+  therefore always describes the same scan as the metadata, and it is
+  registered wherever `bucket_inventory` is.
+- **Trip updates presence** counts any of the multi-asset's four tables, so
+  a detour-only day (no `trip_updates` rows, a `trip_modifications` file) is
+  not a false `missing`.
+- **Not blocking.** The check is not `blocking=True`; a failing audit never
+  stops `inventory.json` from publishing.
+
 ## Follow-ups
+
+- Tracked as: the three known gaps (trip_updates 2026-08-22, 2026-09-05,
+  2026-09-10) are backfilled operationally, recorded on #77.
+- Issue [#92](https://github.com/JarvusInnovations/gtfs-realtime-archiver/issues/92) —
+  continuous per-run recording (compaction manifest), after
+  which this audit can read manifests instead of listing raw.
