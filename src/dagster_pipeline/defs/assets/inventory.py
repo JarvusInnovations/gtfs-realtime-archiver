@@ -1,15 +1,26 @@
 """Bucket inventory asset for discovering parquet files and generating inventory.json."""
 
+import binascii
 import io
 import json
 import re
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import dagster as dg
 import gcsfs  # type: ignore[import-untyped]
 import pyarrow.parquet as pq
 from google.cloud import storage
+from pydantic import Field
 
+from dagster_pipeline.defs.assets.compaction import (
+    TRIP_UPDATES_TABLES,
+    decode_base64url,
+    url_to_partition_key,
+)
 from dagster_pipeline.defs.resources import GCSResource
 
 
@@ -133,20 +144,334 @@ def load_feeds_metadata(
     return feeds
 
 
+# --- Completeness audit (specs/behaviors/compaction.md, "Completeness audit") ---
+
+# A .pb at or below this size is a header-only FeedMessage: an empty feed's
+# header is ~15 bytes and the smallest message carrying one entity is ~21.
+# Same threshold as the reconciliation dashboard's HEADER_ONLY_MAX.
+HEADER_ONLY_MAX_BYTES = 20
+
+# A day whose raws are contentful but never larger than this is "suspect":
+# almost always HTTP-200 vendor error bodies (41-byte BusTime gateway
+# errors, few-hundred-byte HTML not-found pages) that fail to parse.
+SUSPECT_MAX_BYTES = 1024
+
+# Trailing complete days audited per run. Never the full raw retention:
+# the raw bucket holds ~300k .pb per day fleet-wide.
+MISSING_PARTITION_WINDOW_DAYS = 7
+MISSING_PARTITION_WINDOW_MAX_DAYS = 31
+
+# Daily compaction for date D fires at this hour UTC on D+1 (schedules.py;
+# a test pins the two together). A day is audited only once that run has
+# had COMPACTION_GRACE to finish, so a busy feed still compacting is not
+# reported as missing.
+COMPACTION_SCHEDULE_HOUR_UTC = 2
+COMPACTION_GRACE = timedelta(hours=24)
+
+# Raw feed types and the parquet tables their compaction asset writes. The
+# trip_updates multi-asset writes four tables from one pass; any of them
+# existing means the partition was compacted.
+COMPACTION_OUTPUT_TABLES: dict[str, tuple[str, ...]] = {
+    "vehicle_positions": ("vehicle_positions",),
+    "trip_updates": tuple(spec.table_name for spec in TRIP_UPDATES_TABLES),
+    "service_alerts": ("service_alerts",),
+}
+
+# Asset keys to re-materialize for each raw feed type (a backfill must name
+# every member of the non-subsettable trip_updates multi-asset).
+COMPACTION_ASSET_KEYS: dict[str, tuple[str, ...]] = {
+    feed_type: tuple(f"{table}_parquet" for table in tables)
+    for feed_type, tables in COMPACTION_OUTPUT_TABLES.items()
+}
+
+MISSING_PARTITIONS_CHECK = "no_missing_partitions"
+
+_LISTING_WORKERS = 16
+
+_RAW_FEED_PATTERN = re.compile(r"/base64url=(?P<base64url>[A-Za-z0-9_-]+)/[^/]+\.pb$")
+
+
+@dataclass
+class RawFeedDay:
+    """Raw .pb counts for one (feed_type, date, base64url)."""
+
+    total: int = 0
+    contentful: int = 0
+    max_bytes: int = 0
+
+
+def missing_partition_window(now: datetime, days: int) -> list[date]:
+    """Trailing ``days`` UTC dates, newest first, safe to audit at ``now``.
+
+    The newest date is the latest D whose compaction run (COMPACTION_SCHEDULE_HOUR_UTC
+    on D+1) fired at least COMPACTION_GRACE before ``now``. Today is never included.
+    """
+    if days < 1:
+        raise ValueError("days must be >= 1")
+    now_utc = now.astimezone(UTC)
+    settled = now_utc - COMPACTION_GRACE - timedelta(hours=COMPACTION_SCHEDULE_HOUR_UTC)
+    newest = settled.date() - timedelta(days=1)
+    return [newest - timedelta(days=i) for i in range(days)]
+
+
+def _utcnow() -> datetime:
+    """Current time; a seam for tests."""
+    return datetime.now(UTC)
+
+
+def _hour_prefixes(feed_type: str, day: date) -> list[str]:
+    """Raw hour prefixes for a day; the format is fixed by storage.py."""
+    d = day.isoformat()
+    return [f"{feed_type}/date={d}/hour={d}T{h:02d}:00:00Z/" for h in range(24)]
+
+
+def _scan_raw_prefix(bucket: storage.Bucket, prefix: str) -> dict[str, RawFeedDay]:
+    """Aggregate .pb names and sizes under one raw hour prefix, per base64url."""
+    result: dict[str, RawFeedDay] = {}
+    blobs = bucket.list_blobs(
+        prefix=prefix,
+        match_glob="**.pb",
+        fields="items(name,size),nextPageToken",
+    )
+    for blob in blobs:
+        match = _RAW_FEED_PATTERN.search(blob.name)
+        if not match:
+            continue
+        size = int(blob.size or 0)
+        agg = result.setdefault(match.group("base64url"), RawFeedDay())
+        agg.total += 1
+        if size > HEADER_ONLY_MAX_BYTES:
+            agg.contentful += 1
+        agg.max_bytes = max(agg.max_bytes, size)
+    return result
+
+
+def _scan_parquet_prefix(bucket: storage.Bucket, table: str, day: date) -> set[str]:
+    """base64urls with a data.parquet for one table and date."""
+    present: set[str] = set()
+    blobs = bucket.list_blobs(
+        prefix=f"{table}/date={day.isoformat()}/",
+        fields="items(name),nextPageToken",
+    )
+    for blob in blobs:
+        match = re.search(r"/base64url=([A-Za-z0-9_-]+)/data\.parquet$", blob.name)
+        if match:
+            present.add(match.group(1))
+    return present
+
+
+def _merge_raw(
+    target: dict[str, RawFeedDay],
+    part: dict[str, RawFeedDay],
+) -> None:
+    for b64, agg in part.items():
+        acc = target.setdefault(b64, RawFeedDay())
+        acc.total += agg.total
+        acc.contentful += agg.contentful
+        acc.max_bytes = max(acc.max_bytes, agg.max_bytes)
+
+
+def classify_missing_partitions(
+    raw: dict[tuple[str, date], dict[str, RawFeedDay]],
+    parquet_present: dict[tuple[str, date], set[str]],
+) -> list[dict[str, Any]]:
+    """Compare raw feed-days with parquet presence; return reported partitions.
+
+    ``raw`` is keyed by (feed_type, date); ``parquet_present`` by
+    (table, date). Header-only feed-days are never reported.
+    """
+    reported: list[dict[str, Any]] = []
+    for (feed_type, day), feeds in raw.items():
+        tables = COMPACTION_OUTPUT_TABLES[feed_type]
+        present: set[str] = set()
+        for table in tables:
+            present |= parquet_present.get((table, day), set())
+        for b64, agg in feeds.items():
+            if agg.contentful == 0 or b64 in present:
+                continue
+            try:
+                url: str | None = decode_base64url(b64)
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                url = None
+            reported.append(
+                {
+                    "feed_type": feed_type,
+                    "date": day.isoformat(),
+                    "base64url": b64,
+                    "feed_url": url,
+                    "partition_key": (
+                        f"{day.isoformat()}|{url_to_partition_key(url)}" if url else None
+                    ),
+                    "assets": list(COMPACTION_ASSET_KEYS[feed_type]),
+                    "pb_count": agg.total,
+                    "contentful_count": agg.contentful,
+                    "max_bytes": agg.max_bytes,
+                    "class": "missing" if agg.max_bytes > SUSPECT_MAX_BYTES else "suspect",
+                }
+            )
+    reported.sort(key=lambda r: (r["date"], r["feed_type"], r["feed_url"] or r["base64url"]))
+    return reported
+
+
+def find_missing_partitions(
+    client: storage.Client,
+    protobuf_bucket: str,
+    parquet_bucket: str,
+    days: Iterable[date],
+    feed_types: Iterable[str] = tuple(COMPACTION_OUTPUT_TABLES),
+    workers: int = _LISTING_WORKERS,
+) -> list[dict[str, Any]]:
+    """List the raw and parquet sides over ``days`` and classify the gaps.
+
+    Listing only: object names and sizes, no downloads. Raw listing fans out
+    over (feed_type, date, hour) prefixes, never per feed.
+    """
+    days = list(days)
+    feed_types = list(feed_types)
+    raw_bucket = client.bucket(protobuf_bucket)
+    pq_bucket = client.bucket(parquet_bucket)
+
+    raw_units = [
+        (feed_type, day, prefix)
+        for feed_type in feed_types
+        for day in days
+        for prefix in _hour_prefixes(feed_type, day)
+    ]
+    pq_units = [
+        (table, day)
+        for feed_type in feed_types
+        for table in COMPACTION_OUTPUT_TABLES[feed_type]
+        for day in days
+    ]
+
+    raw: dict[tuple[str, date], dict[str, RawFeedDay]] = {
+        (feed_type, day): {} for feed_type in feed_types for day in days
+    }
+    parquet_present: dict[tuple[str, date], set[str]] = {}
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        raw_results = pool.map(lambda u: _scan_raw_prefix(raw_bucket, u[2]), raw_units)
+        pq_results = pool.map(lambda u: _scan_parquet_prefix(pq_bucket, u[0], u[1]), pq_units)
+        for (feed_type, day, _), part in zip(raw_units, raw_results, strict=True):
+            _merge_raw(raw[(feed_type, day)], part)
+        for unit, present in zip(pq_units, pq_results, strict=True):
+            parquet_present[unit] = present
+
+    return classify_missing_partitions(raw, parquet_present)
+
+
+def missing_partitions_check_result(
+    reported: list[dict[str, Any]],
+    window: list[date],
+) -> dg.AssetCheckResult:
+    """ERROR when any partition is missing, WARN when only suspect ones exist."""
+    missing = [r for r in reported if r["class"] == "missing"]
+    suspect = [r for r in reported if r["class"] == "suspect"]
+    metadata: dict[str, Any] = {
+        "window_start": window[-1].isoformat(),
+        "window_end": window[0].isoformat(),
+        "missing_count": len(missing),
+        "suspect_count": len(suspect),
+        "missing_partitions": dg.MetadataValue.json(missing),
+        "suspect_partitions": dg.MetadataValue.json(suspect),
+    }
+    if missing:
+        return dg.AssetCheckResult(
+            check_name=MISSING_PARTITIONS_CHECK,
+            passed=False,
+            severity=dg.AssetCheckSeverity.ERROR,
+            metadata=metadata,
+            description=(
+                f"{len(missing)} partition(s) have contentful raws and no parquet; "
+                "re-materialize them (see the backfill procedure)."
+            ),
+        )
+    if suspect:
+        return dg.AssetCheckResult(
+            check_name=MISSING_PARTITIONS_CHECK,
+            passed=False,
+            severity=dg.AssetCheckSeverity.WARN,
+            metadata=metadata,
+            description=(
+                f"{len(suspect)} partition(s) have only small (<= {SUSPECT_MAX_BYTES} B) "
+                "raws and no parquet; likely vendor error bodies."
+            ),
+        )
+    return dg.AssetCheckResult(
+        check_name=MISSING_PARTITIONS_CHECK,
+        passed=True,
+        metadata=metadata,
+    )
+
+
+class BucketInventoryConfig(dg.Config):
+    """Run config for bucket_inventory; defaults suit the daily schedule."""
+
+    missing_partition_window_days: int = Field(
+        default=MISSING_PARTITION_WINDOW_DAYS,
+        ge=1,
+        le=MISSING_PARTITION_WINDOW_MAX_DAYS,
+        description="Trailing complete UTC days audited for missing partitions",
+    )
+
+
+def _audit_missing_partitions(
+    context: dg.AssetExecutionContext,
+    gcs: GCSResource,
+    client: storage.Client,
+    window_days: int,
+) -> tuple[list[dict[str, Any]], list[date]]:
+    window = missing_partition_window(_utcnow(), window_days)
+    context.log.info(
+        f"Auditing missing partitions for {window[-1].isoformat()}..{window[0].isoformat()} "
+        f"in gs://{gcs.protobuf_bucket}"
+    )
+    reported = find_missing_partitions(client, gcs.protobuf_bucket, gcs.parquet_bucket, window)
+    for r in reported:
+        context.log.warning(
+            f"{r['class']} partition: {r['feed_type']} {r['partition_key'] or r['base64url']} "
+            f"({r['contentful_count']} contentful .pb, max {r['max_bytes']} B)"
+        )
+    return reported, window
+
+
+def _audit_metadata(reported: list[dict[str, Any]], window: list[date]) -> dict[str, Any]:
+    return {
+        "missing_partitions": dg.MetadataValue.json(reported),
+        "missing_partition_count": sum(1 for r in reported if r["class"] == "missing"),
+        "suspect_partition_count": sum(1 for r in reported if r["class"] == "suspect"),
+        "missing_partition_window": f"{window[-1].isoformat()}..{window[0].isoformat()}",
+    }
+
+
 @dg.asset(
     compute_kind="python",
     group_name="metadata",
     description="Bucket inventory JSON file for CLI tooling to discover available feeds and date ranges",
     deps=[dg.AssetKey("feeds_metadata")],
+    check_specs=[
+        dg.AssetCheckSpec(
+            name=MISSING_PARTITIONS_CHECK,
+            asset="bucket_inventory",
+            description=(
+                "Every (feed type, date, feed) with contentful raw protobufs in the "
+                "trailing window has a parquet partition (specs/behaviors/compaction.md)"
+            ),
+        )
+    ],
 )
 def bucket_inventory(
     context: dg.AssetExecutionContext,
+    config: BucketInventoryConfig,
     gcs: GCSResource,
-) -> dg.Output[dict[str, int]]:
+) -> Iterator[dg.Output[dict[str, int]] | dg.AssetCheckResult]:
     """Generate inventory.json at bucket root summarizing all available parquet data.
 
     Lists all data.parquet blobs, reads their metadata for row counts,
-    aggregates per feed URL, and writes inventory.json to bucket root.
+    aggregates per feed URL, and writes inventory.json to bucket root. Then
+    audits a trailing window of the raw bucket for partitions compaction
+    should have written, reported as metadata and the no_missing_partitions
+    asset check.
     """
     client = gcs.get_client()
     fs = gcsfs.GCSFileSystem(project=gcs.project_id)
@@ -169,10 +494,19 @@ def bucket_inventory(
         context.log.info("No data found, writing empty inventories")
         _upload_json(client, gcs.parquet_bucket, "inventory.json", [])
         _upload_json(client, gcs.parquet_bucket, "schedules.json", [])
-        return dg.Output(
-            {"feeds_count": 0, "files_processed": 0, "schedule_feeds": 0, "schedule_versions": 0},
-            metadata={"feeds_count": 0, "files_processed": 0},
+        reported, window = _audit_missing_partitions(
+            context, gcs, client, config.missing_partition_window_days
         )
+        yield dg.Output(
+            {"feeds_count": 0, "files_processed": 0, "schedule_feeds": 0, "schedule_versions": 0},
+            metadata={
+                "feeds_count": 0,
+                "files_processed": 0,
+                **_audit_metadata(reported, window),
+            },
+        )
+        yield missing_partitions_check_result(reported, window)
+        return
 
     # Step 3: Read row counts for each file (uses range reads for efficiency)
     context.log.info("Reading parquet metadata for row counts")
@@ -253,7 +587,13 @@ def bucket_inventory(
         f"Wrote schedules.json with {len(schedule_feeds)} feeds, {schedule_versions} versions"
     )
 
-    return dg.Output(
+    # Step 8: Audit the trailing window for missing partitions (metadata +
+    # asset check only; inventory.json's published shape is unchanged)
+    reported, window = _audit_missing_partitions(
+        context, gcs, client, config.missing_partition_window_days
+    )
+
+    yield dg.Output(
         {
             "feeds_count": len(feeds_output),
             "files_processed": len(parquet_files),
@@ -267,8 +607,10 @@ def bucket_inventory(
             "total_bytes": total_bytes,
             "schedule_feeds": len(schedule_feeds),
             "schedule_versions": schedule_versions,
+            **_audit_metadata(reported, window),
         },
     )
+    yield missing_partitions_check_result(reported, window)
 
 
 def _build_schedule_inventory(

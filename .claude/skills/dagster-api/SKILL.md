@@ -105,6 +105,40 @@ Claude Code's sandbox classifies these as shared-resource modifications and
 may block them; that prompt is the user's decision to make, so surface it
 rather than routing around it.
 
+## Backfilling a missing partition
+
+The `no_missing_partitions` asset check on `bucket_inventory` lists the
+partitions compaction should have written and did not, over a trailing window
+of complete days (rule: `specs/behaviors/compaction.md`, *Completeness
+audit*). Each entry in the check's `missing_partitions` metadata carries the
+`partition_key` and the `assets` to backfill, so nothing needs re-deriving:
+
+1. **Read the class.** `missing` (largest raw over 1 KB) means real data was
+   probably dropped: backfill it. `suspect` (every raw 1 KB or less) is almost
+   always vendor error bodies served with HTTP 200, and a re-run would write
+   nothing. Look before acting; usually there is nothing to recover.
+   Header-only days are never listed, because no parquet is correct for them.
+2. **Check retention.** Re-materializing reads raw. Past the raw bucket's
+   lifecycle the run finds no input and no-ops, so backfill soon.
+3. **Launch it** with the entry's `assets` (comma-joined) and
+   `partition_key`. For `trip_updates` that is all four members of the
+   non-subsettable multi-asset:
+
+   ```bash
+   .claude/skills/dagster-api/scripts/dagster-graphql backfill \
+     trip_updates_parquet,trip_modifications_parquet,shapes_parquet,stops_parquet \
+     '2026-09-05|gtfsrt.prod.obanyc.com/tripUpdates'
+   ```
+
+   Single-asset types take one key: `vehicle_positions_parquet` or
+   `service_alerts_parquet`. Several keys of the same type can go in one call.
+   The feed half of the key is `url_to_partition_key(url)`: `https://` dropped,
+   `http://` replaced by `~` (so `~host/path`, never `~http://host/path`).
+   The key must already be registered in the type's `*_feeds` dynamic
+   partition; `partitions <asset>` shows whether it is.
+4. **Confirm.** The next `bucket_inventory` run (04:00 UTC daily, or
+   materialize it) re-audits the window; the entry should be gone.
+
 ## Worked example: the feed that archived but never appeared
 
 King County Metro merged, deployed, and archived cleanly for nine days without
