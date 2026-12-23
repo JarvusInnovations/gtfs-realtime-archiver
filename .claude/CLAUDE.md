@@ -294,7 +294,7 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 uv run dg launch --partition "2026-01-01|gtfs.example.com/feed"
 ```
 
-Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered.
+Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered. To find and backfill partitions compaction missed, see "Backfilling a missing partition" in the `dagster-api` skill.
 
 **Inspecting the live instance**: the deployed pipeline's real state — sensor
 status and tick errors, registered dynamic partitions, run history — is only
