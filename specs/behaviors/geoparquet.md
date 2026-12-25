@@ -135,20 +135,15 @@ compute kernels; each WKB value is one `struct.pack` call. No new runtime
 dependency is needed: the point encoder and the polyline decoder live in the
 repo. The upload carries the object stamp (§ Tracking progress).
 
-After the release, compaction's daily runs only ever write the **newest** date
-of a feed-table, which is the safe direction under § Ordering: plain glob
-readers take the oldest file's schema, which still lacks `geometry`, and simply
-ignore the column in the newer file. The one unsafe case is re-materializing an
-**old** date of a feed-table whose newer dates are still unpatched: written as
-GeoParquet, that older file would carry `geometry` ahead of newer files
-without it. So before writing a spatial table, compaction lists the feed-table
-(one listing with a server-side glob) and, if any newer date lacks the stamp,
-writes that day as plain Parquet (no `geometry`, no `geo`, no stamp), logs a
-warning and marks the partition metadata `geoparquet_deferred`. The file is
-then simply one more unstamped file, which the patch brings up in order and the
-`geoparquet_complete` check keeps red until it does. This never creates the
-hazard, where the alternative (write GeoParquet and flag it) would create it
-and only report it.
+After the release, compaction always writes GeoParquet with the stamp,
+including when it re-materializes an old date. Its daily runs write the newest
+dates, which is the safe direction for plain glob readers (§ Mixed state
+during the patch).
+
+**Recommended sequence:** release and deploy the compaction change first, then
+run the patch. New days then arrive as GeoParquet while the patch works
+backwards from the newest dates, so a feed's oldest file is normally the last
+to gain `geometry`.
 
 The column registry (`schemas.py`) declares `geometry` on the three tables, and
 the field-coverage manifest marks it as derived, not as a protobuf field.
@@ -171,27 +166,22 @@ The patch (`python -m dagster_pipeline.geoparquet_patch`):
   whose only grant is object read/write on the parquet bucket. It is not a
   Dagster job and starts no Dagster runs, so it adds nothing to Dagster's run
   history. The job's default arguments are a dry run.
-- **Shards by feed-table**, not by object: the shard key is the pair (table,
-  `base64url`), and a task owns it when the first 8 bytes of its SHA-256,
-  modulo the task count, equal the task index (`CLOUD_RUN_TASK_INDEX` of
-  `CLOUD_RUN_TASK_COUNT`, or `--shard i/n` when run by hand). One task owns
-  every date of a feed-table, the hash is stable across processes, so tasks
-  never collide and any task can be rerun alone. Parallelism is therefore
-  bounded by the number of feed-tables (29 on 2026-12-25: 22
-  `vehicle_positions` feeds, 4 `shapes`, 3 `stops`). A task exits non-zero
-  when any of its files failed.
-- **Patches each feed-table strictly newest date first, one date at a time**
-  (§ Ordering). Before each file it lists the feed-table again and takes the
-  newest unstamped date, so an older date is touched only when every newer date
-  is stamped, including a newer file compaction wrote meanwhile or one a
-  stopped run left behind. A file that fails verification or is skipped as
-  changed underneath **stops that feed-table**: nothing older is touched, and
-  the summary names the feed-table and the date it stopped at.
+- **Shards** by object: each task takes the objects whose name hashes (first 8
+  bytes of SHA-256, modulo the task count) to its index, read from
+  `CLOUD_RUN_TASK_INDEX` and `CLOUD_RUN_TASK_COUNT`, or from `--shard i/n` when
+  run by hand. The hash is stable across processes, so any number of tasks can
+  run in parallel without colliding, and any task can be rerun alone.
+- Takes **one listing per table at the start** (no re-listing per file) and
+  works its own objects **newest date first** across all tables and feeds, so
+  all tasks sweep from the newest dates toward the oldest roughly together and
+  the oldest files change last.
 - Works over `gs://{parquet bucket}/{feed_type}/date=*/base64url=*/data.parquet`
-  for the three tables, with optional table and feed filters, and
-  `--start-date` as the oldest date to patch. There is no newest bound: every
-  newer date has to be patched first anyway. A canary is one feed, its most
-  recent week (`--start-date` a week back), one task.
+  for the three tables, with optional table and feed filters and an inclusive
+  date range (`--start-date`, `--end-date`, either optional). A canary is any
+  feed, any week, one task.
+- A file that fails verification or is skipped as changed underneath is
+  reported and counted, and the task **carries on**. The task exits non-zero at
+  the end when any file failed.
 - **Skips** a file whose object carries the stamp, from the listing alone, so it
   is restartable and safe to run over days compaction has already written the
   new way. An unstamped file is checked by reading only its footer (two ranged
@@ -232,27 +222,28 @@ restored for a week (and is billed for that week). Each task prints a JSON
 summary that counts files
 seen, patched, stamped in place, would-patch and would-stamp (dry run),
 skipped as already done, skipped as changed underneath, and failed
-(verification or an unreadable footer), with the failures named, and the
-feed-tables it stopped and where. The run log is
+(verification or an unreadable footer), with the failures named. The run log is
 for diagnosis; the stamp is the record of progress.
 
-## Ordering
+## Mixed state during the patch
 
 A plain glob read without `union_by_name` (DuckDB:
 `read_parquet('…/vehicle_positions/date=*/base64url=<feed>/data.parquet', hive_partitioning=true)`)
 takes its schema from the first file of the glob, the oldest date. If that file
 lacks `geometry` and later files have it, the extra column is ignored and the
 read works. If that file **has** `geometry` and any later file lacks it, the
-read fails ("schema mismatch in glob"; verified with DuckDB 2.0.1). A known
-consumer reads exactly this way, and unknown consumers must be assumed to.
+read fails ("schema mismatch in glob"; verified with DuckDB 2.0.1).
 
-So a feed-table must never be in the state "an older date is GeoParquet while a
-newer date is not". The rule: a feed-table gains `geometry` from its newest date
-backwards, and its oldest file is the last to change, which is the moment plain
-readers of that feed see the column. Compaction keeps to it by deferring an old
-re-materialized date (§ New days), the patch by its newest-first order and stop
-rule (§ Bringing history up), and the status report and the daily check count
-any feed-table that breaks it (§ Tracking progress).
+A feed-table (one table, one feed) is **mixed** when an older date is stamped
+while a newer date is not. **Plain-glob readers without `union_by_name` can
+fail on a feed while it is mixed. This is accepted for the duration of the
+patch run**, in exchange for a patch that runs fully parallel. The recommended
+sequence (compaction first, then a newest-first patch) keeps it unlikely: a
+feed is mixed only where tasks finish an older date of it before a newer one,
+or where a newer file failed or was skipped. Consumers should read across dates
+with `union_by_name`. `status` and the daily check report the count of mixed
+feed-tables as information; it is not a pass/fail condition, and it is
+necessarily 0 once every file is stamped.
 
 ## Tracking progress
 
@@ -269,10 +260,10 @@ logs.
   the generation precondition, without a rewrite.
 - **Status.** `status` does one bucket listing per table (listings carry
   object metadata) and reports, per table: total files, stamped, remaining,
-  the oldest and newest unstamped dates, the number of feed-tables, and the
-  number of **unsafe** feed-tables (some date stamped while a newer date is
-  not), which must always be 0. Output is a table or, with `--json`, JSON. It
-  is read-only and needs no Dagster:
+  the oldest and newest unstamped dates, the number of feed-tables, and, as
+  information, the number of **mixed** feed-tables (§ Mixed state during the
+  patch). Output is a table or, with `--json`, JSON. It is read-only and needs
+  no Dagster:
   `uv run python -m dagster_pipeline.geoparquet_patch status --bucket <parquet bucket> [--json] [--anonymous]`
   (`--anonymous` works because the bucket is public).
 - **Daily coverage.** `bucket_inventory` already lists the whole parquet
@@ -283,9 +274,10 @@ logs.
   per-table coverage has no place in its published shape.
 - **Red/green.** The `geoparquet_complete` asset check on `bucket_inventory`
   fails at ERROR severity while any `vehicle_positions`, `stops` or `shapes`
-  file lacks the stamp, with the unstamped count, the oldest unstamped date, the
-  unsafe feed-table count and list, and the per-table coverage in its metadata.
-  Any unsafe feed-table is named first in its description. It goes green when the patch is
+  file lacks the stamp, with the unstamped count, the oldest unstamped date and
+  the per-table coverage in its metadata. Pass/fail is only "every file
+  stamped"; the mixed feed-table count and list are in its metadata as
+  information. It goes green when the patch is
   complete, and turns red again if anything ever writes an unstamped file.
 
 ## Reporting
@@ -315,10 +307,11 @@ data-quality signal about that feed.
   way [published-artifacts.md § Change process](published-artifacts.md)
   already describes for any additive column (`union_by_name` in DuckDB was
   checked on a mix of patched and unpatched files).
-- **Plain glob readers** (no `union_by_name`) are the reason for § Ordering:
-  they keep working throughout because a feed's oldest file is always the last
-  to gain `geometry`. Until that moment they simply do not see the column for
-  that feed.
+- **Plain glob readers** (no `union_by_name`) do not see the column for a feed
+  until its oldest file has it, and can fail on a feed while it is mixed during
+  the patch run (§ Mixed state during the patch). That is accepted; consumers
+  should read with `union_by_name`. The known consumer that reads this way is
+  being changed to.
 - **gtfsrt.io** (`site/`): its examples are `SELECT *` in DuckDB and
   `read_parquet` in Polars; both read the new column without change.
 
