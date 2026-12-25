@@ -47,6 +47,20 @@ gs://parquet.gtfsrt.io/{feed_type}/date={YYYY-MM-DD}/base64url={encoded}/data.pa
   column registry: `src/dagster_pipeline/defs/assets/schemas.py`, held complete
   by the field-coverage manifest tests.
 - Compression: zstd.
+- **GeoParquet** (additive, see [geoparquet.md](geoparquet.md)):
+  `vehicle_positions`, `stops` and `shapes` files are GeoParquet 1.1. Each has
+  a last `geometry` column (WKB, nullable, derived from the row's own
+  coordinate columns or polyline) and a `geo` key in the Parquet file
+  metadata. Each such object also carries the custom object metadata
+  `geoparquet: 1.1.0` (HTTP header `x-goog-meta-geoparquet`), set in the same
+  upload as the content; it marks files written as GeoParquet and is how patch
+  progress is counted. Files written before the change gain the column, the key
+  and the stamp when the one-off patch job rewrites them from themselves; until
+  then a mix of files with and without `geometry` is normal, read with
+  `union_by_name`. Consumer search (in-repo surfaces, 2026-12-25): `site/`
+  examples are `SELECT *` / `read_parquet` and read the new column unchanged;
+  `bucket_inventory` reads only row counts from footers; the BigQuery external
+  tables declare `geometry` as `BYTES` in the same change.
 - **Consumers**: transit-lake dbt (`packages/dbt-gtfs-rt/macros/rt_helpers.sql`,
   tenant `sources.yml`); gtfsrt-sandbox (docs/scripts); BigQuery external
   tables (`tf/bigquery.tf`).

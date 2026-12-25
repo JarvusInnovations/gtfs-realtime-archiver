@@ -4,9 +4,9 @@
 
 Every published RT parquet file whose table holds a location is a valid
 **GeoParquet 1.1** file: it carries a `geometry` column and the file-level `geo`
-metadata that names it. A reader that knows GeoParquet (DuckDB spatial,
-GeoPandas, QGIS, GDAL) opens the file as spatial data with no setup. A reader
-that does not sees one more binary column and is otherwise unaffected.
+metadata that names it. A reader that knows GeoParquet (DuckDB, GeoPandas,
+QGIS, GDAL) opens the file as spatial data with no setup. A reader that does
+not sees one more binary column and is otherwise unaffected.
 
 This is an **additive** change to a published contract
 ([published-artifacts.md](published-artifacts.md),
@@ -20,20 +20,26 @@ and stay authoritative.
 | --- | --- | --- | --- |
 | `vehicle_positions` | Point | `longitude`, `latitude` | either is null, or the pair is not a valid position (below) |
 | `stops` | Point | `stop_lon`, `stop_lat` | either is null, or the pair is not valid |
-| `shapes` | LineString | `encoded_polyline` | the string is null, empty, does not decode, or decodes to fewer than two points |
+| `shapes` | LineString | `encoded_polyline` | the string is null, empty, does not decode, decodes to fewer than two points, or has a point that is not valid |
 
 `trip_updates`, `service_alerts` and `trip_modifications` hold no location.
 They get no `geometry` column and no `geo` metadata, and stay plain Parquet.
+
+Code: `src/dagster_pipeline/defs/assets/geoparquet.py` (geometry, metadata,
+stamp, coverage), `compaction.py` (new days), `defs/geoparquet_patch.py` (the
+history patch job and its status mode), `geoparquet_status.py` (read-only
+status CLI), and the coverage check on `bucket_inventory` (`inventory.py`).
 
 ## The geometry column
 
 - Name: `geometry`. Type: Parquet `BYTE_ARRAY` (Arrow `binary`), nullable. It
   is the **last** column of the table, so positional readers of the earlier
   columns are undisturbed.
-- Encoding: **WKB**, ISO, little-endian, two dimensions. A Point is 21 bytes.
-  WKB is chosen over the GeoArrow encodings 1.1 also allows because every
-  GeoParquet reader accepts it, and BigQuery reads it as `BYTES` that
-  `ST_GEOGFROMWKB` converts.
+- Encoding: **WKB**, two dimensions, little-endian. This is the OGC Simple
+  Features WKB GeoParquet names, which for 2D geometries is byte-for-byte the
+  ISO (SQL/MM) WKB too. A Point is 21 bytes. WKB is chosen over the GeoArrow
+  encodings 1.1 also allows because every GeoParquet reader accepts it, and
+  BigQuery reads it as `BYTES` that `ST_GEOGFROMWKB` converts.
 - Coordinates are x = longitude, y = latitude, in degrees, as `float64`
   widened from the stored `float32` with no rounding and no reprojection. The
   geometry is therefore exactly the point the scalar columns name, and can
@@ -41,6 +47,12 @@ They get no `geometry` column and no `geo` metadata, and stay plain Parquet.
 - **A geometry is derived only from other columns of the same row.** Nothing
   is read from the raw protobuf for it. That is what lets history be patched
   from the parquet files themselves (§ Bringing history up).
+- Written without column statistics and without dictionary encoding. Min/max
+  over WKB bytes cannot prune anything, and for LineStrings each row group's
+  statistic would repeat whole polylines in the footer. Positions rarely
+  repeat within a row group; on a real `vehicle_positions` day the plain
+  encoding was about 20% smaller than the dictionary attempt. Every other
+  column keeps compaction's existing settings.
 
 ### Valid position
 
@@ -57,11 +69,15 @@ it is not a position would be a semantic judgment this layer does not make.
 ### Shapes
 
 `encoded_polyline` is decoded with the Encoded Polyline Algorithm at precision
-5, the precision GTFS Realtime specifies for `Shape.encoded_polyline`. Decoded
-points are (latitude, longitude) pairs and are written as (x = longitude,
-y = latitude). A string that fails to decode, or decodes to a point outside the
-valid ranges, yields a null geometry for that row and is counted (§ Reporting);
-it never fails the partition.
+5 (degrees × 10⁵). GTFS Realtime states no precision of its own: the
+`Shape.encoded_polyline` comment points at Google's algorithm page, and that
+algorithm is defined at 10⁵. GTFS Realtime also requires at least two points.
+Decoded points are (latitude, longitude) pairs and are written as
+(x = longitude, y = latitude). A string that is empty, fails to decode
+(a character outside the algorithm's alphabet, a value cut off mid-chunk), has
+fewer than two points, or has a point outside the valid ranges yields a null
+geometry for that row and is counted as invalid (§ Reporting); it never fails
+the partition.
 
 ## The `geo` metadata
 
@@ -83,12 +99,22 @@ One key, `geo`, in the Parquet file's key-value metadata, holding UTF-8 JSON:
 
 - `geometry_types` is `["Point"]` for `vehicle_positions` and `stops`, and
   `["LineString"]` for `shapes`.
-- `crs` is **omitted**. GeoParquet's default is OGC:CRS84, longitude then
-  latitude on WGS 84, which is what GTFS Realtime positions are.
-- `bbox` is the extent of the file's non-null geometries. It is omitted when
-  every geometry in the file is null.
-- No other key of the file's metadata is added, changed or removed. Whatever
-  the writer already records (the Arrow schema among it) is kept.
+- `crs` is **omitted**. Per GeoParquet 1.1, a missing `crs` means coordinates
+  are longitude, latitude on the WGS84 datum, and the default is OGC:CRS84 for
+  CRS-aware readers. That is what GTFS Realtime positions are ("degrees North/
+  East, in the WGS-84 coordinate system").
+- `edges` is **omitted**, so readers take the default, `planar`. A shape's
+  segments are straight lines in longitude/latitude, as the polyline draws them.
+- `bbox` is the extent of the file's non-null geometries, computed as the plain
+  minimum and maximum of every coordinate. GeoParquet takes the bbox format
+  from RFC 7946 § 5, which also allows a west > east box for data crossing the
+  antimeridian; these files never write that form. A plain min/max box always
+  contains every geometry, and no feed archived today crosses the
+  antimeridian. `bbox` is omitted when every geometry in the file is null (it
+  is optional in GeoParquet).
+- No other key of the file's metadata is added or removed, and none changes
+  except `ARROW:schema`, the Arrow writer's serialized schema, which is
+  necessarily rewritten to describe the one new column.
 
 ### Not included: a bounding-box covering column
 
@@ -102,9 +128,11 @@ spatially this is the place to revisit it.
 ## New days: compaction
 
 The compaction step builds `geometry` for each batch from the batch's own
-columns, vectorized, and writes the `geo` metadata when it closes the file
-(the `bbox` is accumulated across batches). No new dependency is needed for
-points; the polyline decoder is small enough to live in the repo.
+columns and writes the `geo` metadata when it closes the file (the `bbox` is
+accumulated across batches). Validity and the extent are computed with Arrow
+compute kernels; each WKB value is one `struct.pack` call. No new runtime
+dependency is needed: the point encoder and the polyline decoder live in the
+repo. The upload carries the object stamp (§ Tracking progress).
 
 The column registry (`schemas.py`) declares `geometry` on the three tables, and
 the field-coverage manifest marks it as derived, not as a protobuf field.
@@ -115,68 +143,147 @@ Existing files are brought up by rewriting each one **from itself**: read the
 parquet file, add `geometry` computed from its own columns, write the `geo`
 metadata, replace the object. Recompacting from the raw `.pb` snapshots would
 produce the same bytes of geometry at many times the cost, because the
-geometry depends on nothing the parquet file lacks.
+geometry depends on nothing the parquet file lacks. (It also could not reach
+files older than the 365-day raw retention.)
 
-The patch job:
+The patch job (`geoparquet_patch_job`, one op with run config):
 
+- Has three modes: `dry_run` (the default) only counts what it would do;
+  `patch` does it; `status` reports coverage and touches nothing
+  (§ Tracking progress).
 - Works one object at a time over
   `gs://{parquet bucket}/{feed_type}/date=*/base64url=*/data.parquet` for the
-  three tables, with an optional date range and feed filter, and a dry run that
-  only counts.
-- **Skips** a file that already has a `geo` key and a `geometry` column, so it
+  three tables, with an optional date range (inclusive) and feed filter.
+- **Skips** a file whose object carries the stamp, from the listing alone, so it
   is restartable and safe to run over days compaction has already written the
-  new way.
-- Streams row groups, keeps the file's compression (zstd, level 9), row-group
-  boundaries and row order, and appends `geometry` as the last column.
-- **Verifies before replacing:** the new file has the same row count, the same
-  schema plus exactly one column, and every pre-existing column compares equal
-  to the original, value for value, nulls included. A file that fails
-  verification is left untouched and reported.
+  new way. An unstamped file is checked by reading only its footer (two ranged
+  reads); one that already has a `geo` key and a `geometry` column is stamped
+  in place without being rewritten.
+- Pins its reads to the generation it listed, so a file re-materialized while
+  it is being read is never read half old, half new.
+- Streams row groups, keeps row-group boundaries and row order, writes with
+  compaction's settings (zstd level 9; the level is a writer setting the file
+  does not record, so "the file's own level" cannot be recovered), and appends
+  `geometry` as the last column.
+- **Verifies before replacing:** the new file has the same row count and the
+  same row groups, the same schema (field metadata included) plus exactly one
+  last `geometry` column, the same key-value metadata apart from `geo` and
+  `ARROW:schema`, and every pre-existing column compares equal to the original,
+  value for value, nulls included, with floats compared bit for bit (so `NaN`
+  matches itself). A file that fails verification is left untouched and
+  reported.
 - **Replaces conditionally:** the upload carries an `ifGenerationMatch`
   precondition on the generation it read, so a file re-materialized meanwhile
   by compaction is never overwritten by a stale patch; that file is skipped,
-  since compaction wrote it the new way.
+  since compaction wrote it the new way. The metadata-only stamp of an already
+  valid file carries the same precondition.
+- Keeps the object's storage class, content type, cache control and custom
+  metadata. A rewrite is a new object generation, so the bucket's age-based
+  lifecycle clock restarts for it; keeping the class means a Coldline file stays
+  Coldline rather than coming back as Standard. Replacing a Nearline or
+  Coldline object before its minimum storage duration (30 or 90 days in that
+  class) bills the remainder as an early deletion, and reading it bills
+  retrieval.
 - Never creates a file where none exists (a day and feed with zero records has
   no file) and never deletes one.
 
-It is run by an operator, not on a schedule, and its run is recorded: files
-seen, patched, skipped as already done, skipped as changed underneath, failed
-verification.
+It is run by an operator, not on a schedule, best from the deployed Dagster
+instance so the bytes never leave Google Cloud. Its run summary counts files
+seen, patched, stamped in place, would-patch and would-stamp (dry run),
+skipped as already done, skipped as changed underneath, and failed
+(verification or an unreadable footer), with the failures named. The run log is
+for diagnosis; the stamp is the record of progress.
+
+## Tracking progress
+
+Progress of the history patch is read from the bucket itself, never from run
+logs.
+
+- **The stamp.** Every file written as GeoParquet carries the custom object
+  metadata `geoparquet: 1.1.0` on its GCS object (the key is `geoparquet`, the
+  value the GeoParquet version the file conforms to; it reads back as the
+  `x-goog-meta-geoparquet` header). Compaction sets it when it writes a new day,
+  and the patch job when it replaces a file. In both cases it is set **in the
+  same upload as the content**, so content and stamp cannot disagree. A file
+  found already valid but unstamped is stamped by a metadata-only patch under
+  the generation precondition, without a rewrite.
+- **Status.** The patch job's `status` mode does one bucket listing per table
+  (listings carry object metadata) and reports, per table: total files,
+  stamped, remaining, and the oldest and newest unstamped dates. It logs a
+  table and returns the same figures as JSON run metadata. The same report is
+  available without Dagster, read-only and machine-readable:
+  `uv run python -m dagster_pipeline.geoparquet_status --bucket <parquet bucket> [--json] [--anonymous]`
+  (`--anonymous` works because the bucket is public).
+- **Daily coverage.** `bucket_inventory` already lists the whole parquet
+  bucket once a day. It counts the stamp from that same listing and records
+  per-table coverage as materialization metadata (`geoparquet_coverage`). It is
+  not added to `inventory.json`: that artifact is an array of per-feed objects
+  over the three primary tables only (it leaves out `stops` and `shapes`), so
+  per-table coverage has no place in its published shape.
+- **Red/green.** The `geoparquet_complete` asset check on `bucket_inventory`
+  fails at ERROR severity while any `vehicle_positions`, `stops` or `shapes`
+  file lacks the stamp, with the unstamped count, the oldest unstamped date and
+  the per-table coverage in its metadata. It goes green when the patch is
+  complete, and turns red again if anything ever writes an unstamped file.
 
 ## Reporting
 
 Compaction's partition metadata and the patch job's summary both carry, per
-table: rows, rows with a geometry, rows with a null geometry, and of those how
-many were null because the source was absent versus present but invalid (a
-coordinate out of range, a polyline that did not decode). A rise in the
-"invalid" count for a feed is a data-quality signal about that feed.
+table: rows (`geometry_rows`), rows with a geometry (`geometry_non_null`),
+rows with a null geometry (`geometry_null`), and of those how many were null
+because the source was absent (`geometry_null_absent`) versus present but
+invalid (`geometry_null_invalid`: a coordinate out of range or not finite, a
+polyline that did not decode). A rise in the invalid count for a feed is a
+data-quality signal about that feed.
 
 ## Consumers
 
-- **DuckDB** (`INSTALL spatial`), **GeoPandas**, **QGIS**, **GDAL**: read
-  `geometry` as a geometry natively.
-- **BigQuery external tables** (`tf/bigquery.tf`): the column appears as
-  `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a `GEOGRAPHY`. The external table
-  definitions are updated in the same change so the column is declared.
+- **DuckDB** 1.5 and later reads `geometry` as `GEOMETRY('OGC:CRS84')` with no
+  extension loaded; the `spatial` extension adds the `ST_` functions.
+  **GeoPandas**, **QGIS** and **GDAL** read it as geometry natively.
+- **BigQuery external tables** (`tf/bigquery.tf`): the column is declared
+  `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a `GEOGRAPHY`. BigQuery documents
+  that for a GeoParquet *load* the described column becomes `GEOGRAPHY` by
+  default and an explicit schema can keep the raw WKB as `BYTES`; these tables
+  declare their schema explicitly, so `BYTES` is what they ask for. Not yet
+  confirmed against a live external table (the change is not applied).
 - **transit-lake dbt** and other schema-tolerant readers: unaffected until they
   choose to select the column. Between the release and the end of the patch
   run, some files have the column and some do not; readers combine them the
   way [published-artifacts.md § Change process](published-artifacts.md)
-  already describes for any additive column.
+  already describes for any additive column (`union_by_name` in DuckDB was
+  checked on a mix of patched and unpatched files).
+- **gtfsrt.io** (`site/`): its examples are `SELECT *` in DuckDB and
+  `read_parquet` in Polars; both read the new column without change.
 
 ## Size
 
-A WKB point is 21 bytes a row before compression, and consecutive rows of one
-vehicle differ in a few low bytes, which zstd handles well. The cost is
-**measured, not assumed**: the change is accepted with a before-and-after size
-for one real day of the largest `vehicle_positions` feed recorded in the plan.
+A WKB point is 21 bytes a row before compression, and a LineString 9 bytes plus
+16 per point, against an encoded polyline's few characters per point. The cost
+was **measured, not assumed**, by patching one real day of each table locally
+(2026-12-23, the largest `vehicle_positions` feed in the inventory, and the
+larger of the two feeds that publish `shapes` and `stops`):
+
+| Table | Rows | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| `vehicle_positions` | 6,075,629 | 222.9 MB | 258.4 MB | +15.9% |
+| `shapes` | 47,513 | 41.4 MB | 102.4 MB | +147.4% |
+| `stops` | 4,319 | 21.1 MB | 21.6 MB | +2.3% |
+
+Every row of the three files had a valid geometry (no absent or invalid
+nulls). The `shapes` increase is large in proportion because the polyline is a
+compact text encoding and WKB is not; it is small in bytes, since `shapes`
+holds a few percent of the bucket. Details are in `plans/geoparquet.md`.
 
 ## Principles
 
 **Inherited:**
 
 - [published-artifacts-evolve-additively](../principles.md#published-artifacts-evolve-additively)
-  — one new last column and one new metadata key; nothing else moves.
+  — one new last column, one new file metadata key and one new object metadata
+  key; nothing else moves.
+- [derived-data-outlives-raw](../principles.md#derived-data-outlives-raw) —
+  history is patched from the parquet files, which outlive the raw snapshots.
 
 **Local:**
 
@@ -184,3 +291,6 @@ for one real day of the largest `vehicle_positions` feed recorded in the plan.
   derived from the same row, never corrected, and always recomputable.
 - **Standards over conventions.** The files follow GeoParquet as published, with
   its defaults, so no reader needs to be told anything about them.
+- **The bucket is the truth about its own state.** Progress and completeness are
+  read from what the objects carry (the stamp), not from logs of the runs that
+  wrote them.
