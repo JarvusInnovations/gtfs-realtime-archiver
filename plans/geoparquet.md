@@ -1,11 +1,12 @@
 ---
-status: in-progress
+status: done
 depends: []
 specs:
   - specs/behaviors/geoparquet.md
   - specs/behaviors/compaction.md
   - specs/behaviors/published-artifacts.md
 issues: []
+pr: 122
 ---
 
 # Plan: GeoParquet for vehicle positions, stops and shapes
@@ -65,25 +66,25 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 
 ## Validation
 
-- [ ] WKB bytes for known points and a known polyline match shapely; the
+- [x] WKB bytes for known points and a known polyline match shapely; the
       decoder matches the algorithm's documented example
-- [ ] Valid-position rule, null handling (absent vs invalid), `geo` content,
+- [x] Valid-position rule, null handling (absent vs invalid), `geo` content,
       bbox and its omission when all null are tested
-- [ ] Compaction writes a file GeoPandas and DuckDB open as geometry, with the
+- [x] Compaction writes a file GeoPandas and DuckDB open as geometry, with the
       stamp on the same upload
-- [ ] Patch job tests: skip-if-stamped (no read), valid-unstamped stamped in
+- [x] Patch job tests: skip-if-stamped (no read), valid-unstamped stamped in
       place, verification failure leaves the file untouched, generation
       precondition path, dry run, every pre-existing column byte-for-byte equal
-- [ ] Sharding: shards partition the listing disjointly and stably, env and
+- [x] Sharding: shards partition the listing disjointly and stably, env and
       `--shard` both work, every object is patched exactly once across tasks,
       a rerun task is a no-op, a failing file makes the task exit non-zero
-- [ ] `status` command (one listing per table, JSON), coverage metadata and
+- [x] `status` command (one listing per table, JSON), coverage metadata and
       the `geoparquet_complete` check (red with count and oldest date, green
       when stamped)
-- [ ] Field-coverage manifest and BigQuery DDL parity tests updated; the
+- [x] Field-coverage manifest and BigQuery DDL parity tests updated; the
       Cloud Run job in tofu; `tofu fmt` and `tofu validate` clean (no apply)
-- [ ] Size measured on one real day per table, read-only (numbers in Notes)
-- [ ] CI suite green: ruff, ruff format, mypy strict, `dg check defs`, pytest
+- [x] Size measured on one real day per table, read-only (numbers in Notes)
+- [x] CI suite green: ruff, ruff format, mypy strict, `dg check defs`, pytest
 
 ## Risks / unknowns
 
@@ -194,4 +195,21 @@ the job and its service account; they stay idle until executed.
 The owner's tracking addition (stamp, status, coverage, check) arrived mid-build
 and is built in this PR.
 
+**Build notes.** The draft spec's patch job was first built as a Dagster op;
+the owner then moved it to a sharded Cloud Run job to keep it out of Dagster's
+run history, and the op was removed in the same PR. A staging slip put the
+module move into the tf commit (620054c); the next commit completes it. The
+BigQuery `BYTES` declaration is unconfirmed against a live external table
+(Risks). External consumer repos named by the published-artifacts change
+process (transit-lake, gtfsrt-sandbox) were not searched in this build; the
+change is additive, which the process says needs no coordination.
+
 ## Follow-ups
+
+- Tracked as: the operator patch run (canary, then the full run, then the
+  `geoparquet_complete` check going green) — commands in Notes; needs the
+  release deployed first so the job exists.
+- Tracked as: owner decision on a higher zstd level for the geometry column
+  only (Notes, "Cutting the growth"); not built.
+- Tracked as: confirm `geometry` reads as `BYTES` on the live BigQuery
+  external tables after the release apply.
