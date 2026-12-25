@@ -1,14 +1,17 @@
 # One-off GeoParquet history patch (specs/behaviors/geoparquet.md).
 #
 # A Cloud Run job, not a Dagster job, so the patch never fills Dagster's run
-# history. Each execution runs many tasks; every task takes the objects
-# whose stable name hash falls in its shard (CLOUD_RUN_TASK_INDEX of
-# CLOUD_RUN_TASK_COUNT), so tasks never collide and any task can be rerun.
+# history. Each execution runs many tasks; every task owns whole feed-tables
+# (stable hash of table + base64url modulo CLOUD_RUN_TASK_COUNT), so tasks
+# never collide, any task can be rerun, and each feed-table is patched
+# strictly newest date first (plain glob readers take the oldest file's
+# schema). Parallelism is bounded by feed count (22 vehicle_positions feeds,
+# 29 feed-tables in all as of 2026-12-25).
 # No schedule: an operator executes it, overriding --args. The default args
 # are a dry run, so an execution without overrides writes nothing.
 #
 #   gcloud run jobs execute geoparquet-patch --region us-central1 \
-#     --tasks 32 --args patch
+#     --tasks 16 --args patch
 #
 # Progress is the `geoparquet` stamp on each object, read with
 # `python -m dagster_pipeline.geoparquet_patch status`.
@@ -45,16 +48,17 @@ resource "google_cloud_run_v2_job" "geoparquet_patch" {
   template {
     # Defaults for an execution; override per run with
     # `gcloud run jobs execute --tasks N --args ...`
-    task_count  = 32
-    parallelism = 32
+    task_count  = 16
+    parallelism = 16
 
     template {
       service_account = google_service_account.geoparquet_patch.email
       # Restartable: a retried task skips every file it already stamped.
       max_retries = 1
-      # The largest vehicle_positions files take about two minutes each;
-      # one shard of 32 is ~180 files.
-      timeout = "21600s"
+      # One task patches a whole feed-table sequentially: the largest feed
+      # (57 GB, 299 files) is ~9 hours at the measured ~0.55 s/MB, and two
+      # large feeds can hash to the same task. A retry resumes from the stamps.
+      timeout = "86400s"
 
       containers {
         # The Dagster code-server image already carries dagster_pipeline;
