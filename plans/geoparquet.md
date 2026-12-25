@@ -22,13 +22,17 @@ from the bucket itself.
   columns, plus the `geo` file metadata with `bbox`, written by compaction.
 - The column registry (`schemas.py`, `DERIVED_COLUMNS`) and the field-coverage
   manifest (`DERIVED` entries), the BigQuery external table DDL (`BYTES`).
-- `geoparquet_patch_job`: one-off, restartable, verify-then-conditionally-replace
-  rewrite of existing files from themselves, with `dry_run` / `patch` /
-  `status` modes.
+- The history patch (`python -m dagster_pipeline.geoparquet_patch`): one-off,
+  restartable, verify-then-conditionally-replace rewrite of existing files from
+  themselves, with `status` / `dry-run` / `patch` commands, run as ONE Cloud
+  Run job with many tasks sharded by a stable hash of the object name
+  (`CLOUD_RUN_TASK_INDEX`/`COUNT`, or `--shard i/n`); the job, its service
+  account (object access on the parquet bucket only) and no schedule in
+  `tf/geoparquet_patch.tf` (owner addition; not applied). Not a Dagster job.
 - Tracking progress (owner addition during the build): the `geoparquet`
   object-metadata stamp set in the same upload by compaction and the patch job,
-  metadata-only stamping of already-valid files, `status` mode and a read-only
-  status CLI, per-table coverage on `bucket_inventory`, and the
+  metadata-only stamping of already-valid files, a read-only `status` command
+  (JSON with `--json`), per-table coverage on `bucket_inventory`, and the
   `geoparquet_complete` asset check.
 - Spec corrections where the 1.1 text or the code disagreed with the draft
   spec; README; size measured on real data.
@@ -53,7 +57,7 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 - Compaction adds `geometry` per batch after `from_pylist` and the `geo` key
   through `ParquetWriter.add_key_value_metadata` before close; the upload sets
   the stamp as object metadata.
-- The patch job lists per table (optionally per date and feed), skips stamped
+- The patch lists per table (optionally per date and feed), skips stamped
   objects from the listing, reads only the footer of unstamped ones, rewrites
   row group by row group, verifies, and uploads with `if_generation_match`.
 - Coverage on `bucket_inventory` reuses the asset's existing full listing; it
@@ -70,11 +74,14 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 - [ ] Patch job tests: skip-if-stamped (no read), valid-unstamped stamped in
       place, verification failure leaves the file untouched, generation
       precondition path, dry run, every pre-existing column byte-for-byte equal
-- [ ] Status mode and CLI (one listing per table, JSON), coverage metadata and
+- [ ] Sharding: shards partition the listing disjointly and stably, env and
+      `--shard` both work, every object is patched exactly once across tasks,
+      a rerun task is a no-op, a failing file makes the task exit non-zero
+- [ ] `status` command (one listing per table, JSON), coverage metadata and
       the `geoparquet_complete` check (red with count and oldest date, green
       when stamped)
-- [ ] Field-coverage manifest and BigQuery DDL parity tests updated;
-      `tofu fmt` and `tofu validate` clean (no apply)
+- [ ] Field-coverage manifest and BigQuery DDL parity tests updated; the
+      Cloud Run job in tofu; `tofu fmt` and `tofu validate` clean (no apply)
 - [ ] Size measured on one real day per table, read-only (numbers in Notes)
 - [ ] CI suite green: ruff, ruff format, mypy strict, `dg check defs`, pytest
 
@@ -117,15 +124,71 @@ the geometry column was 5.91 MB with dictionary encoding and 4.75 MB without
 Nearline, 91.9 GB Coldline), 198 `stops` (3.8 GB) and 214 `shapes` (9.8 GB)
 files since 2026-08-06; 5,854 objects, about 277 GB, none stamped. At the
 local rates above the patch is roughly 48 hours of single-threaded work
-(about 40 of it `vehicle_positions`), so run it by date range in several
-`patch` runs from the deployed instance; it is restartable. Storage grows by
+(about 40 of it `vehicle_positions`), about 1.5 hours per task across 32
+Cloud Run tasks; it is restartable. Storage grows by
 about 57 GB. Bills that follow from the bucket's tiers: retrieval of 75 GB
 Nearline and 92 GB Coldline, and early-deletion charges for objects inside
 their minimum duration (about 1,283 Coldline objects, 59 GB, and 551 Nearline
 objects, 28 GB, judged by creation time). At list prices these are a few
 dollars; running it from outside Google Cloud would add internet egress on
-~277 GB down and ~334 GB up, which is why the spec says run it from the
-deployed instance.
+~277 GB down and ~334 GB up, which is why it runs as a Cloud Run job in the
+bucket's region.
+
+**Owner's prototype measurements** (recorded for comparison; the units
+match ours once GB is read as GiB): the three tables hold 5,442 + 214 + 198 =
+5,854 files, 245 + 9.2 + 3.5 ≈ 258 GiB (trip_updates, untouched, 1,493 GiB);
+`vehicle_positions` files have about 900 rows per row group; rewriting 34 MB,
+154 MB and 226 MB VP files at zstd 9 took 28 s, 68 s and 87 s on one core and
+grew them 9.6%, 19.4% and 19.7%; DELTA_BYTE_ARRAY on geometry only took 19.4%
+to 17.6%. Ours agree: the same 5,854 objects and 276.6 GB (= 257.6 GiB); our
+226 MB-class file took 122 s because it includes the full re-read verification.
+
+**Cutting the growth (geometry column only; existing columns, row order and
+row groups untouched).** Measured on the first 600 row groups of each real file,
+geometry bytes as a share of the original file:
+
+| Geometry encoding | VP | shapes |
+| --- | --- | --- |
+| dictionary (pyarrow default), zstd 9 | 20.3% | 214.3% |
+| DELTA_BYTE_ARRAY, zstd 9 | 19.2% | 213.7% |
+| DELTA_BYTE_ARRAY, zstd 19 | 18.0% | 185.8% |
+| DELTA_LENGTH_BYTE_ARRAY, zstd 9 | 16.4% | 213.8% |
+| **plain, no dictionary, zstd 9 (built)** | **16.3%** | **213.8%** |
+| plain, no dictionary, zstd 19 | 15.6% | 185.8% |
+
+Turning dictionary encoding off for `geometry` is the material, free cut and is
+built: it beats the prototype's DELTA_BYTE_ARRAY result (17.6%) and took the
+whole real VP file from +19.8% to +15.9%. A higher zstd level on the geometry
+column only (pyarrow takes a per-column level) would take VP about 0.7 points
+further and shapes about 28 points, at a higher write cost per file that was not
+measured; proposed, not built, since compaction would pay it daily. Little more
+is available within GeoParquet: WKB must be `BYTE_ARRAY` (so no fixed-width
+byte-stream-split), and the remaining cost is the two float64 coordinates per
+row in ~900-row row groups.
+
+**Soft delete.** The parquet bucket has a 7-day soft-delete policy, so every
+generation the patch replaces is kept, restorable and billed, for a week. That
+is the rollback window for a bad patch, and roughly the bucket's patched bytes
+(~277 GB) are billed twice for that week.
+
+**Run commands** (operator; none of these have been run):
+
+```bash
+# 1. Status, read-only, from anywhere
+uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous --json
+
+# 2. Canary: one feed, one week, one task
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
+  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
+
+# 3. Full run: 32 tasks; rerun any failed task, or the whole job, safely
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
+```
+
+The tofu has the job's defaults (32 tasks, 32 in parallel, 1 vCPU / 4 GiB,
+6-hour task timeout, one retry, default args `dry-run`). Note that the
+release's `deploy.yaml` runs a full `tofu apply`, so releasing this PR creates
+the job and its service account; they stay idle until executed.
 
 **Spec corrections** are in the spec commit message and summarized in the PR.
 The owner's tracking addition (stamp, status, coverage, check) arrived mid-build
