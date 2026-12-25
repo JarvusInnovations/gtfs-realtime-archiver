@@ -11,7 +11,6 @@ from dagster_pipeline.defs.assets import (
     trip_updates_tables,
     vehicle_positions_parquet,
 )
-from dagster_pipeline.defs.geoparquet_patch import geoparquet_patch_job
 from dagster_pipeline.defs.resources import GCSResource, SecretManagerResource
 from dagster_pipeline.defs.schedules import (
     bucket_inventory_schedule,
@@ -38,8 +37,6 @@ defs = dg.Definitions(
         trip_updates_compaction_job,
         service_alerts_compaction_job,
         inventory_job,
-        # One-off operator job, no schedule (specs/behaviors/geoparquet.md)
-        geoparquet_patch_job,
     ],
     schedules=[
         vehicle_positions_schedule,

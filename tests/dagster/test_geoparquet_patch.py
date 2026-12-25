@@ -1,4 +1,4 @@
-"""The GeoParquet history patch job (specs/behaviors/geoparquet.md
+"""The GeoParquet history patch (specs/behaviors/geoparquet.md
 § Bringing history up, § Tracking progress).
 
 Storage is an in-memory fake with object generations, so the
@@ -6,6 +6,7 @@ ifGenerationMatch path, the stamp and the skip rules are exercised without
 any bucket.
 """
 
+import hashlib
 import io
 import json
 import math
@@ -13,14 +14,13 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
-import dagster as dg
 import geopandas
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from google.api_core.exceptions import NotFound, PreconditionFailed
 
-from dagster_pipeline.defs import geoparquet_patch as gp
+from dagster_pipeline import geoparquet_patch as gp
 from dagster_pipeline.defs.assets.compaction import encode_base64url
 from dagster_pipeline.defs.assets.geoparquet import STAMP_KEY, STAMP_VALUE, point_wkb
 from dagster_pipeline.defs.assets.schemas import (
@@ -28,8 +28,6 @@ from dagster_pipeline.defs.assets.schemas import (
     STOPS_SCHEMA,
     VEHICLE_POSITIONS_SCHEMA,
 )
-from dagster_pipeline.defs.resources import GCSResource
-from dagster_pipeline.geoparquet_status import main as status_main
 
 BUCKET = "parquet-bucket"
 FEED = "https://gtfs.example.com/vehicle_positions"
@@ -538,42 +536,134 @@ def test_status_counts_from_one_listing_per_table() -> None:
     assert "2026-07-01..2026-07-05" in text
 
 
-def test_status_cli_json(
+def test_status_cli_json(capsys: pytest.CaptureFixture[str]) -> None:
+    store = _status_store()
+    assert gp.main(["status", "--bucket", BUCKET, "--json"], client=FakeClient(store)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["vehicle_positions"]["remaining"] == 2
+    assert out["stops"]["oldest_unstamped_date"] == "2026-08-06"
+
+
+def test_status_cli_anonymous_client(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = _status_store()
-    from dagster_pipeline import geoparquet_status
+    from google.cloud import storage
 
     monkeypatch.setattr(
-        geoparquet_status.storage.Client,
-        "create_anonymous_client",
-        staticmethod(lambda: FakeClient(store)),
+        storage.Client, "create_anonymous_client", staticmethod(lambda: FakeClient(store))
     )
-    assert status_main(["--bucket", BUCKET, "--anonymous", "--json"]) == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["vehicle_positions"]["remaining"] == 2
+    assert gp.main(["status", "--bucket", BUCKET, "--anonymous"]) == 0
+    assert "2026-07-01..2026-07-05" in capsys.readouterr().out
 
 
-def test_job_status_mode_and_default_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = _status_store()
-    store.put(_vp_name("2026-07-09"), _old_vp_file(VP_GROUPS))
-    monkeypatch.setattr(GCSResource, "get_client", lambda _self: FakeClient(store))
-    resources = {"gcs": GCSResource(protobuf_bucket="pb", parquet_bucket=BUCKET)}
+# ---- sharding and the CLI -----------------------------------------------
 
-    result = gp.geoparquet_patch_job.execute_in_process(
-        resources=resources,
-        run_config={"ops": {"geoparquet_patch": {"config": {"mode": "status"}}}},
+
+def test_shards_partition_the_listing_disjointly_and_stably() -> None:
+    names = [
+        _vp_name(f"2026-07-{d:02d}", f"https://f{f}.example.com/vp")
+        for d in range(1, 29)
+        for f in range(5)
+    ]
+    owners = [[n for n in names if gp.Shard(i, 7).owns(n)] for i in range(7)]
+    flat = [n for shard in owners for n in shard]
+    assert sorted(flat) == sorted(names)  # every object exactly once
+    assert all(owners)  # 140 names over 7 shards: none empty
+    # stable: a sha256 of the name, not Python's per-process hash()
+    assert gp.Shard(3, 7).owns(names[0]) == (
+        int.from_bytes(hashlib.sha256(names[0].encode()).digest()[:8], "big") % 7 == 3
     )
-    status = result.output_for_node("geoparquet_patch")
-    assert status["vehicle_positions"]["remaining"] == 3
 
-    result = gp.geoparquet_patch_job.execute_in_process(resources=resources)
-    summary = result.output_for_node("geoparquet_patch")
+
+def test_shard_from_cloud_run_env_and_flag() -> None:
+    assert gp.Shard.from_env({"CLOUD_RUN_TASK_INDEX": "4", "CLOUD_RUN_TASK_COUNT": "16"}) == (
+        gp.Shard(4, 16)
+    )
+    assert gp.Shard.from_env({}) == gp.WHOLE
+    assert gp.Shard.parse("2/5") == gp.Shard(2, 5)
+    for bad in ("5/5", "-1/3", "1/0", "x"):
+        with pytest.raises(ValueError):
+            gp.Shard.parse(bad)
+
+
+def _many_files(store: FakeStore, n: int = 12) -> list[str]:
+    names = []
+    for d in range(1, n + 1):
+        name = _vp_name(f"2026-07-{d:02d}")
+        store.put(name, _old_vp_file([[(-75.0, 40.0)]]))
+        names.append(name)
+    return names
+
+
+def test_cli_patch_by_shard_covers_everything_once(capsys: pytest.CaptureFixture[str]) -> None:
+    store = FakeStore()
+    names = _many_files(store)
+    patched = 0
+    for i in range(3):
+        assert (
+            gp.main(
+                ["patch", "--bucket", BUCKET, "--shard", f"{i}/3", "--json"],
+                client=FakeClient(store),
+            )
+            == 0
+        )
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["shard"] == f"{i}/3"
+        patched += summary["files_patched"]
+    assert patched == len(names)
+    assert sorted(store.uploads) == sorted(names)  # no object written twice
+    # rerunning any task is a no-op from the listing alone
+    store.downloads.clear()
+    assert gp.main(["patch", "--bucket", BUCKET, "--shard", "1/3"], client=FakeClient(store)) == 0
+    assert store.downloads == []
+
+
+def test_cli_reads_shard_from_cloud_run_env(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = FakeStore()
+    names = _many_files(store)
+    monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "0")
+    monkeypatch.setenv("CLOUD_RUN_TASK_COUNT", "4")
+    assert gp.main(["dry-run", "--bucket", BUCKET, "--json"], client=FakeClient(store)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["shard"] == "0/4"
     assert summary["dry_run"] is True
+    assert summary["files_would_patch"] == sum(gp.Shard(0, 4).owns(n) for n in names)
     assert store.uploads == []
 
-    with pytest.raises(dg.Failure):
-        gp.geoparquet_patch_job.execute_in_process(
-            resources=resources,
-            run_config={"ops": {"geoparquet_patch": {"config": {"mode": "bogus"}}}},
-        )
+
+def test_cli_canary_filters_and_failure_exit_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = FakeStore()
+    _many_files(store)
+    store.put(_vp_name("2026-07-03", "https://other.example.com/vp"), b"x")
+    argv = [
+        "patch",
+        "--bucket",
+        BUCKET,
+        "--table",
+        "vehicle_positions",
+        "--feed-url",
+        FEED,
+        "--start-date",
+        "2026-07-01",
+        "--end-date",
+        "2026-07-07",
+        "--shard",
+        "0/1",
+        "--json",
+    ]
+    assert gp.main(argv, client=FakeClient(store)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["files_seen"] == 7 and summary["files_patched"] == 7
+
+    def failing_verify(*_a: Any, **_k: Any) -> None:
+        raise gp.PatchVerificationError("boom")
+
+    monkeypatch.setattr(gp, "verify_patch", failing_verify)
+    argv[argv.index("2026-07-07")] = "2026-07-08"
+    assert gp.main(argv, client=FakeClient(store)) == 2
+    assert json.loads(capsys.readouterr().out)["files_failed"] == 1

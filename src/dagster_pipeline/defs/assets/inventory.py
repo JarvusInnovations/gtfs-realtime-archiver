@@ -429,7 +429,7 @@ def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult
             metadata=metadata,
             description=(
                 f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp, "
-                f"oldest {coverage.oldest_unstamped}; run geoparquet_patch_job."
+                f"oldest {coverage.oldest_unstamped}; run the geoparquet-patch Cloud Run job."
             ),
         )
     return dg.AssetCheckResult(check_name=GEOPARQUET_CHECK, passed=True, metadata=metadata)

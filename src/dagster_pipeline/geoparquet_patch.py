@@ -4,20 +4,32 @@ specs/behaviors/geoparquet.md § Bringing history up. Each vehicle_positions,
 stops and shapes file is rewritten FROM ITSELF: read it, append `geometry`
 computed from its own columns, add the `geo` key, verify every pre-existing
 column is unchanged, and replace the object only if its generation is still
-the one that was read. Run by an operator (Dagster launchpad or
-`dg launch --job geoparquet_patch_job`), never on a schedule. Dry run is
-the default. Progress lives in the bucket: every file written as GeoParquet
-carries the object stamp (STAMP_KEY), and `status` mode / the CLI below
-count it from one listing per table (CLI: dagster_pipeline.geoparquet_status).
+the one that was read.
+
+Runs as ONE Cloud Run job with many tasks (tf/geoparquet_patch.tf), never on
+a schedule and never through Dagster: each task takes the objects whose
+stable name hash falls in its shard (CLOUD_RUN_TASK_INDEX of
+CLOUD_RUN_TASK_COUNT, or --shard i/n by hand), so tasks never collide and
+any task can be rerun. Progress lives in the bucket: every file written as
+GeoParquet carries the object stamp (STAMP_KEY), counted by `status`.
+
+    python -m dagster_pipeline.geoparquet_patch status  [--json] [--anonymous]
+    python -m dagster_pipeline.geoparquet_patch dry-run [filters] [--shard i/n]
+    python -m dagster_pipeline.geoparquet_patch patch   [filters] [--shard i/n]
 """
 
+import argparse
+import hashlib
 import io
-from collections.abc import Callable, Iterable, Iterator
+import json
+import logging
+import os
+import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Protocol
 
-import dagster as dg
 import pyarrow as pa
 import pyarrow.parquet as pq
 from google.api_core.exceptions import NotFound, PreconditionFailed
@@ -36,7 +48,6 @@ from dagster_pipeline.defs.assets.geoparquet import (
     stamp_metadata,
     with_geometry,
 )
-from dagster_pipeline.defs.resources import GCSResource
 
 PATCH_TABLES = tuple(GEOMETRY_SPECS)
 PARQUET_MAGIC = b"PAR1"
@@ -224,6 +235,37 @@ def _dates(start: str, end: str) -> Iterator[str]:
         day += timedelta(days=1)
 
 
+@dataclass(frozen=True)
+class Shard:
+    """Task `index` of `count`; (0, 1) is the whole listing."""
+
+    index: int
+    count: int
+
+    @classmethod
+    def parse(cls, text: str) -> "Shard":
+        index_text, _, count_text = text.partition("/")
+        shard = cls(int(index_text), int(count_text))
+        if shard.count < 1 or not 0 <= shard.index < shard.count:
+            raise ValueError(f"shard must be i/n with 0 <= i < n, not {text!r}")
+        return shard
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] = os.environ) -> "Shard":
+        """Cloud Run job tasks get CLOUD_RUN_TASK_INDEX/COUNT; elsewhere 0/1."""
+        index = int(environ.get("CLOUD_RUN_TASK_INDEX", "0"))
+        count = int(environ.get("CLOUD_RUN_TASK_COUNT", "1"))
+        return cls.parse(f"{index}/{count}")
+
+    def owns(self, object_name: str) -> bool:
+        """Stable across processes and Python versions (unlike hash())."""
+        digest = hashlib.sha256(object_name.encode()).digest()
+        return int.from_bytes(digest[:8], "big") % self.count == self.index
+
+
+WHOLE = Shard(0, 1)
+
+
 def list_patch_targets(
     client: Any,
     bucket_name: str,
@@ -231,6 +273,7 @@ def list_patch_targets(
     start_date: str | None = None,
     end_date: str | None = None,
     feed_url: str | None = None,
+    shard: Shard = WHOLE,
 ) -> Iterator[_Blob]:
     """`{table}/date=*/base64url=*/data.parquet` objects, optionally limited
     to a date range (inclusive) and one feed. Listings carry each object's
@@ -249,6 +292,8 @@ def list_patch_targets(
             if not blob.name.endswith("/data.parquet"):
                 continue
             if feed_segment and f"/{feed_segment}" not in blob.name:
+                continue
+            if not shard.owns(blob.name):
                 continue
             yield blob
 
@@ -366,6 +411,7 @@ def patch_bucket(
     feed_url: str | None = None,
     dry_run: bool = True,
     log: Callable[[str], None] = lambda _msg: None,
+    shard: Shard = WHOLE,
 ) -> PatchSummary:
     """Patch every matching file, one object at a time. Restartable: stamped
     files are skipped from the listing alone. Never creates or deletes an
@@ -374,7 +420,7 @@ def patch_bucket(
     bucket = client.bucket(bucket_name)
     for table_name in _check_tables(tables):
         for listed in list_patch_targets(
-            client, bucket_name, table_name, start_date, end_date, feed_url
+            client, bucket_name, table_name, start_date, end_date, feed_url, shard
         ):
             patch_object(bucket, listed, table_name, summary, log)
     return summary
@@ -402,65 +448,78 @@ def format_status(coverage: GeoParquetCoverage) -> str:
     return "\n".join(lines)
 
 
-class GeoParquetPatchConfig(dg.Config):
-    """Run config for geoparquet_patch_job."""
-
-    # dry_run: count only. patch: rewrite and stamp. status: stamp coverage
-    # from one listing per table, nothing read or written.
-    mode: str = "dry_run"
-    tables: list[str] = list(PATCH_TABLES)
-    start_date: str | None = None  # inclusive, YYYY-MM-DD; with end_date
-    end_date: str | None = None
-    feed_url: str | None = None
-
-
-@dg.op(description="Patch existing parquet files to GeoParquet in place (dry run by default)")
-def geoparquet_patch(
-    context: dg.OpExecutionContext, config: GeoParquetPatchConfig, gcs: GCSResource
-) -> dict[str, Any]:
-    if config.mode not in MODES:
-        raise dg.Failure(f"mode must be one of {MODES}, not {config.mode!r}")
-    client = gcs.get_client()
-    if config.mode == "status":
-        coverage = coverage_status(client, gcs.parquet_bucket, config.tables)
-        context.log.info("\n" + format_status(coverage))
-        status = coverage.as_dict()
-        context.add_output_metadata(
-            {
-                "coverage": dg.MetadataValue.json(status),
-                "remaining": coverage.remaining,
-                "oldest_unstamped_date": coverage.oldest_unstamped or "",
-            }
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m dagster_pipeline.geoparquet_patch",
+        description="GeoParquet history patch (specs/behaviors/geoparquet.md)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("status", "stamp coverage per table from one listing each; read-only"),
+        ("dry-run", "count what patch would do; writes nothing"),
+        ("patch", "rewrite and stamp unstamped files"),
+    ):
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument(
+            "--bucket",
+            default=os.environ.get("GCS_BUCKET_RT_PARQUET"),
+            help="parquet bucket (default: $GCS_BUCKET_RT_PARQUET)",
         )
-        return status
+        cmd.add_argument("--table", action="append", choices=PATCH_TABLES)
+        cmd.add_argument("--json", action="store_true", help="machine-readable output")
+        if name == "status":
+            cmd.add_argument("--anonymous", action="store_true", help="list without credentials")
+            continue
+        cmd.add_argument("--start-date", help="inclusive YYYY-MM-DD, with --end-date")
+        cmd.add_argument("--end-date", help="inclusive YYYY-MM-DD, with --start-date")
+        cmd.add_argument("--feed-url", help="limit to one feed (its URL)")
+        cmd.add_argument(
+            "--shard",
+            type=Shard.parse,
+            help="i/n: this run takes shard i of n "
+            "(default: CLOUD_RUN_TASK_INDEX/CLOUD_RUN_TASK_COUNT, else 0/1)",
+        )
+    return parser
+
+
+def main(argv: list[str] | None = None, client: Any = None) -> int:
+    """CLI entry point. Exit 0 on success, 2 when any file failed (and was
+    left untouched), so a Cloud Run task reports it."""
+    args = _parser().parse_args(argv)
+    if not args.bucket:
+        _parser().error("--bucket (or GCS_BUCKET_RT_PARQUET) is required")
+    tables = args.table or list(PATCH_TABLES)
+    if client is None:
+        from google.cloud import storage
+
+        anonymous = getattr(args, "anonymous", False)
+        client = storage.Client.create_anonymous_client() if anonymous else storage.Client()
+
+    if args.command == "status":
+        coverage = coverage_status(client, args.bucket, tables)
+        print(json.dumps(coverage.as_dict(), indent=2) if args.json else format_status(coverage))
+        return 0
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+    log = logging.getLogger("geoparquet_patch").info
+    shard = args.shard or Shard.from_env()
+    log(f"{args.command} gs://{args.bucket} tables={tables} shard={shard.index}/{shard.count}")
     summary = patch_bucket(
         client,
-        gcs.parquet_bucket,
-        tables=config.tables,
-        start_date=config.start_date,
-        end_date=config.end_date,
-        feed_url=config.feed_url,
-        dry_run=config.mode == "dry_run",
-        log=context.log.info,
+        args.bucket,
+        tables=tables,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        feed_url=args.feed_url,
+        dry_run=args.command == "dry-run",
+        log=log,
+        shard=shard,
     )
-    result = summary.as_metadata()
-    context.add_output_metadata(
-        {
-            k: dg.MetadataValue.json(v) if isinstance(v, dict | list) else v
-            for k, v in result.items()
-        }
-    )
-    if summary.failed:
-        context.log.warning(f"{summary.failed} file(s) failed and were left untouched")
-    return result
+    result = {"shard": f"{shard.index}/{shard.count}", **summary.as_metadata()}
+    # The run summary is for diagnosis; the stamp is the record of progress.
+    print(json.dumps(result, indent=2 if not args.json else None))
+    return 2 if summary.failed else 0
 
 
-@dg.job(
-    description=(
-        "One-off operator job: bring existing vehicle_positions/stops/shapes "
-        "parquet files up to GeoParquet (specs/behaviors/geoparquet.md). "
-        "mode: dry_run (default) | patch | status."
-    )
-)
-def geoparquet_patch_job() -> None:
-    geoparquet_patch()
+if __name__ == "__main__":
+    sys.exit(main())
