@@ -5,6 +5,7 @@ All GCS access goes through in-memory fakes; nothing touches the network.
 """
 
 import re
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -13,9 +14,11 @@ import pytest
 
 from dagster_pipeline.defs.assets import inventory
 from dagster_pipeline.defs.assets.compaction import encode_base64url
+from dagster_pipeline.defs.assets.geoparquet import STAMP_KEY, STAMP_VALUE
 from dagster_pipeline.defs.assets.inventory import (
     COMPACTION_GRACE,
     COMPACTION_SCHEDULE_HOUR_UTC,
+    GEOPARQUET_CHECK,
     HEADER_ONLY_MAX_BYTES,
     MISSING_PARTITIONS_CHECK,
     SUSPECT_MAX_BYTES,
@@ -43,6 +46,7 @@ class FakeBlob:
         self._bucket = bucket
         self.name = name
         self.size = size
+        self.metadata = bucket.object_metadata.get(name)
 
     def exists(self) -> bool:
         return self.name in self._bucket.objects
@@ -56,6 +60,7 @@ class FakeBucket:
     def __init__(self, objects: dict[str, int] | None = None) -> None:
         self.objects: dict[str, int] = dict(objects or {})
         self.uploads: dict[str, str] = {}
+        self.object_metadata: dict[str, dict[str, str]] = {}
         self.list_calls: list[dict[str, Any]] = []
 
     def list_blobs(
@@ -270,8 +275,12 @@ def materialize_inventory(
     monkeypatch: pytest.MonkeyPatch,
     raw: dict[str, int],
     parquet: dict[str, int],
+    stamped: Iterable[str] = (),
 ) -> tuple[dg.ExecuteInProcessResult, FakeClient]:
-    client = FakeClient({RAW: FakeBucket(raw), PARQUET: FakeBucket(parquet)})
+    parquet_bucket = FakeBucket(parquet)
+    for name in stamped:
+        parquet_bucket.object_metadata[name] = {STAMP_KEY: STAMP_VALUE}
+    client = FakeClient({RAW: FakeBucket(raw), PARQUET: parquet_bucket})
     monkeypatch.setattr(GCSResource, "get_client", lambda _self: client)
     monkeypatch.setattr(inventory.gcsfs, "GCSFileSystem", lambda **_: None)
     monkeypatch.setattr(inventory, "read_parquet_row_count", lambda *_: 10)
@@ -284,10 +293,12 @@ def materialize_inventory(
     return result, client
 
 
-def check_evaluation(result: dg.ExecuteInProcessResult) -> Any:
-    [evaluation] = result.get_asset_check_evaluations()
-    assert evaluation.check_name == MISSING_PARTITIONS_CHECK
-    return evaluation
+def check_evaluation(
+    result: dg.ExecuteInProcessResult, check_name: str = MISSING_PARTITIONS_CHECK
+) -> Any:
+    evaluations = {e.check_name: e for e in result.get_asset_check_evaluations()}
+    assert set(evaluations) == {MISSING_PARTITIONS_CHECK, GEOPARQUET_CHECK}
+    return evaluations[check_name]
 
 
 def test_check_fails_with_error_for_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,3 +360,59 @@ def test_raw_outside_window_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     result, _ = materialize_inventory(monkeypatch, raw, {})
     assert check_evaluation(result).passed
+
+
+# --- GeoParquet stamp coverage (specs/behaviors/geoparquet.md) ----------
+
+
+def test_geoparquet_check_fails_while_any_spatial_file_is_unstamped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_day = date(2026, 8, 1)
+    vp_old = parquet_object("vehicle_positions", HTTPS_URL, old_day)
+    vp_new = parquet_object("vehicle_positions", HTTPS_URL, DAY)
+    stops = parquet_object("stops", HTTPS_URL, DAY)
+    shapes = parquet_object("shapes", HTTPS_URL, old_day)
+    tu = parquet_object("trip_updates", HTTPS_URL, old_day)  # not spatial: never counted
+    parquet = {**vp_old, **vp_new, **stops, **shapes, **tu}
+    result, client = materialize_inventory(monkeypatch, {}, parquet, stamped=[*vp_new, *stops])
+    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
+    assert not evaluation.passed
+    assert evaluation.severity == dg.AssetCheckSeverity.ERROR
+    assert evaluation.metadata["unstamped_count"].value == 2
+    assert evaluation.metadata["oldest_unstamped_date"].value == "2026-08-01"
+    coverage = evaluation.metadata["coverage"].value
+    assert coverage["vehicle_positions"] == {
+        "total": 2,
+        "stamped": 1,
+        "remaining": 1,
+        "oldest_unstamped_date": "2026-08-01",
+        "newest_unstamped_date": "2026-08-01",
+    }
+    assert coverage["stops"]["remaining"] == 0
+    assert coverage["shapes"]["remaining"] == 1
+    [mat] = result.asset_materializations_for_node("bucket_inventory")
+    assert mat.metadata["geoparquet_coverage"].value == coverage
+    # inventory.json's published shape is untouched by the coverage scan
+    assert client.buckets[PARQUET].uploads["inventory.json"] == "[]"
+
+
+def test_geoparquet_check_passes_when_every_spatial_file_is_stamped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vp = parquet_object("vehicle_positions", HTTPS_URL, DAY)
+    shapes = parquet_object("shapes", HTTPS_URL, DAY)
+    sa = parquet_object("service_alerts", HTTP_URL, DAY)  # unstamped but not spatial
+    result, _ = materialize_inventory(
+        monkeypatch, {}, {**vp, **shapes, **sa}, stamped=[*vp, *shapes]
+    )
+    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
+    assert evaluation.passed
+    assert evaluation.metadata["unstamped_count"].value == 0
+
+
+def test_geoparquet_check_passes_on_empty_parquet_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _ = materialize_inventory(monkeypatch, {}, {})
+    assert check_evaluation(result, GEOPARQUET_CHECK).passed

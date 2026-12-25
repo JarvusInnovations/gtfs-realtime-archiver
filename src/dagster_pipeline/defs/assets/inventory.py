@@ -21,6 +21,7 @@ from dagster_pipeline.defs.assets.compaction import (
     decode_base64url,
     url_to_partition_key,
 )
+from dagster_pipeline.defs.assets.geoparquet import GeoParquetCoverage
 from dagster_pipeline.defs.resources import GCSResource
 
 
@@ -30,6 +31,9 @@ class BucketScanResult:
     def __init__(self) -> None:
         self.rt_parquet_files: list[dict[str, Any]] = []
         self.schedule_metadata: list[dict[str, str]] = []  # [{path, base64url, feed_digest}]
+        # GeoParquet stamp coverage of vehicle_positions/stops/shapes, counted
+        # from the same listing (specs/behaviors/geoparquet.md § Tracking progress)
+        self.geoparquet = GeoParquetCoverage()
 
 
 # RT pattern: {feed_type}/date={YYYY-MM-DD}/base64url={encoded}/data.parquet.
@@ -62,6 +66,7 @@ def scan_bucket(
         name = blob.name
 
         if name.endswith("data.parquet"):
+            result.geoparquet.add_object(name, blob.metadata)
             match = _RT_PATTERN.match(name)
             if match:
                 result.rt_parquet_files.append(
@@ -404,6 +409,32 @@ def missing_partitions_check_result(
     )
 
 
+GEOPARQUET_CHECK = "geoparquet_complete"
+
+
+def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult:
+    """ERROR while any vehicle_positions/stops/shapes file lacks the
+    GeoParquet object stamp: red until the history patch is done, and red
+    again if a regression ever writes an unstamped file."""
+    metadata: dict[str, Any] = {
+        "unstamped_count": coverage.remaining,
+        "oldest_unstamped_date": coverage.oldest_unstamped or "",
+        "coverage": dg.MetadataValue.json(coverage.as_dict()),
+    }
+    if coverage.remaining:
+        return dg.AssetCheckResult(
+            check_name=GEOPARQUET_CHECK,
+            passed=False,
+            severity=dg.AssetCheckSeverity.ERROR,
+            metadata=metadata,
+            description=(
+                f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp, "
+                f"oldest {coverage.oldest_unstamped}; run geoparquet_patch_job."
+            ),
+        )
+    return dg.AssetCheckResult(check_name=GEOPARQUET_CHECK, passed=True, metadata=metadata)
+
+
 class BucketInventoryConfig(dg.Config):
     """Run config for bucket_inventory; defaults suit the daily schedule."""
 
@@ -457,7 +488,15 @@ def _audit_metadata(reported: list[dict[str, Any]], window: list[date]) -> dict[
                 "Every (feed type, date, feed) with contentful raw protobufs in the "
                 "trailing window has a parquet partition (specs/behaviors/compaction.md)"
             ),
-        )
+        ),
+        dg.AssetCheckSpec(
+            name=GEOPARQUET_CHECK,
+            asset="bucket_inventory",
+            description=(
+                "Every vehicle_positions, stops and shapes file carries the GeoParquet "
+                "object stamp (specs/behaviors/geoparquet.md)"
+            ),
+        ),
     ],
 )
 def bucket_inventory(
@@ -503,9 +542,11 @@ def bucket_inventory(
                 "feeds_count": 0,
                 "files_processed": 0,
                 **_audit_metadata(reported, window),
+                "geoparquet_coverage": dg.MetadataValue.json(scan.geoparquet.as_dict()),
             },
         )
         yield missing_partitions_check_result(reported, window)
+        yield geoparquet_check_result(scan.geoparquet)
         return
 
     # Step 3: Read row counts for each file (uses range reads for efficiency)
@@ -608,9 +649,11 @@ def bucket_inventory(
             "schedule_feeds": len(schedule_feeds),
             "schedule_versions": schedule_versions,
             **_audit_metadata(reported, window),
+            "geoparquet_coverage": dg.MetadataValue.json(scan.geoparquet.as_dict()),
         },
     )
     yield missing_partitions_check_result(reported, window)
+    yield geoparquet_check_result(scan.geoparquet)
 
 
 def _build_schedule_inventory(
