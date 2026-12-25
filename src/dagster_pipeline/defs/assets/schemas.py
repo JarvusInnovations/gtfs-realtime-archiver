@@ -2,6 +2,11 @@
 
 import pyarrow as pa
 
+# Columns computed from other columns of the same row rather than extracted
+# from a protobuf field. Extractors never emit them; compaction fills them
+# after the batch is built (see geoparquet.py).
+DERIVED_COLUMNS = frozenset({"geometry"})
+
 # Vehicle Positions Schema
 # One row per vehicle position entity in the feed
 VEHICLE_POSITIONS_SCHEMA = pa.schema(
@@ -56,6 +61,11 @@ VEHICLE_POSITIONS_SCHEMA = pa.schema(
         pa.field("feed_version", pa.string()),
         pa.field("incrementality", pa.int32()),
         pa.field("is_deleted", pa.bool_()),
+        # GeoParquet geometry (specs/behaviors/geoparquet.md): WKB derived
+        # only from this row's own longitude/latitude; NULL when either is NULL or the pair is not a valid position.
+        # Always the LAST column. Not a protobuf field — the field-coverage
+        # manifest records it as derived.
+        pa.field("geometry", pa.binary()),
     ]
 )
 
@@ -173,6 +183,11 @@ SHAPES_SCHEMA = pa.schema(
         pa.field("feed_version", pa.string()),
         pa.field("incrementality", pa.int32()),
         pa.field("is_deleted", pa.bool_()),
+        # GeoParquet geometry (specs/behaviors/geoparquet.md): WKB derived
+        # only from this row's own encoded_polyline; NULL when the polyline is NULL or not a valid LineString.
+        # Always the LAST column. Not a protobuf field — the field-coverage
+        # manifest records it as derived.
+        pa.field("geometry", pa.binary()),
     ]
 )
 
@@ -210,6 +225,11 @@ STOPS_SCHEMA = pa.schema(
         pa.field("feed_version", pa.string()),
         pa.field("incrementality", pa.int32()),
         pa.field("is_deleted", pa.bool_()),
+        # GeoParquet geometry (specs/behaviors/geoparquet.md): WKB derived
+        # only from this row's own stop_lon/stop_lat; NULL when either is NULL or the pair is not a valid position.
+        # Always the LAST column. Not a protobuf field — the field-coverage
+        # manifest records it as derived.
+        pa.field("geometry", pa.binary()),
     ]
 )
 

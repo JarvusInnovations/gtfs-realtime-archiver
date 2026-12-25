@@ -23,6 +23,7 @@ from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.transit import gtfs_realtime_pb2
 
 from dagster_pipeline.defs.assets.schemas import (
+    DERIVED_COLUMNS,
     SERVICE_ALERTS_SCHEMA,
     SHAPES_SCHEMA,
     STOPS_SCHEMA,
@@ -42,6 +43,16 @@ SCHEMAS = {
 
 # Columns not produced from any proto field: pipeline provenance metadata.
 SYNTHESIZED_COLUMNS = {"source_file", "feed_url", "fetch_timestamp"}
+
+# Columns derived from OTHER COLUMNS of the same row, not from any proto
+# field: "table.column" -> what it is computed from. The GeoParquet geometry
+# (specs/behaviors/geoparquet.md) is a view of the scalar coordinate columns,
+# which stay the record and keep their own manifest entries above/below.
+DERIVED: dict[str, str] = {
+    "vehicle_positions.geometry": "WKB Point from longitude/latitude",
+    "stops.geometry": "WKB Point from stop_lon/stop_lat",
+    "shapes.geometry": "WKB LineString decoded from encoded_polyline",
+}
 
 # Whole subtrees dropped as a unit; the walk does not descend into them.
 # Every entry must name a reason (and an issue where a decision is pending).
@@ -472,6 +483,19 @@ def test_manifest_columns_exist_and_cover_schemas() -> None:
             assert column in SCHEMAS[table].names, f"{path} -> {target}: no such column"
             covered[table].add(column)
 
+    for target in DERIVED:
+        table, column = target.split(".", 1)
+        assert column in SCHEMAS[table].names, f"derived {target}: no such column"
+        assert column in DERIVED_COLUMNS, f"derived {target} missing from DERIVED_COLUMNS"
+        assert target not in {t for d in MANIFEST.values() if isinstance(d, list) for t in d}, (
+            f"{target} is derived; it must not also claim a proto field"
+        )
+        covered[table].add(column)
+
     for table, schema in SCHEMAS.items():
         orphans = set(schema.names) - covered[table] - SYNTHESIZED_COLUMNS
         assert not orphans, f"{table} columns fed by no proto field: {orphans}"
+        stray = (set(schema.names) & DERIVED_COLUMNS) - {
+            t.split(".", 1)[1] for t in DERIVED if t.startswith(f"{table}.")
+        }
+        assert not stray, f"{table} derived columns with no DERIVED entry: {stray}"

@@ -26,6 +26,7 @@ from dagster_pipeline.defs.assets.compaction import (
     extract_vehicle_positions,
 )
 from dagster_pipeline.defs.assets.schemas import (
+    DERIVED_COLUMNS,
     SERVICE_ALERTS_SCHEMA,
     SHAPES_SCHEMA,
     STOPS_SCHEMA,
@@ -563,7 +564,9 @@ def test_record_keys_match_schemas_exactly() -> None:
     for schema, records in cases:
         assert records, "each case must yield at least one record"
         for record in records:
-            assert set(record.keys()) == set(schema.names)
+            # Derived columns (geometry) are filled after extraction, from
+            # the batch's own columns — extractors never emit them
+            assert set(record.keys()) == set(schema.names) - DERIVED_COLUMNS
         # Round-trip through Arrow with the explicit schema: catches a
         # wrong-typed value at test time instead of at compaction write time,
         # where it would surface as a per-file warning and a short parquet.
@@ -956,6 +959,8 @@ def test_bigquery_ddl_matches_schemas() -> None:
             "double": "FLOAT64",
             "timestamp[us, tz=UTC]": "TIMESTAMP",
             "bool": "BOOL",
+            # GeoParquet WKB geometry: Parquet BYTE_ARRAY reads as BYTES
+            "binary": "BYTES",
         }
         bq_entries = {name: (type_, mode) for name, type_, mode in entries}
         for field in schema:
