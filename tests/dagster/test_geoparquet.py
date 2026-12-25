@@ -12,7 +12,6 @@ import json
 import math
 import struct
 import tempfile
-from types import SimpleNamespace
 from typing import Any
 
 import dagster as dg
@@ -227,14 +226,6 @@ class _FakeBucket:
     def blob(self, name: str) -> _FakeBlob:
         return _FakeBlob(self._store, name)
 
-    def list_blobs(self, prefix: str = "", **_kwargs: Any) -> list[SimpleNamespace]:
-        # compaction's ordering check lists the feed-table's other dates
-        return [
-            SimpleNamespace(name=n, metadata=UPLOAD_METADATA.get(n))
-            for n in sorted(self._store)
-            if n.startswith(prefix)
-        ]
-
 
 class _FakeClient:
     def __init__(self, store: dict[str, bytes]) -> None:
@@ -389,47 +380,3 @@ def test_compaction_writes_geoparquet_shapes_and_stops(
     # Non-spatial outputs stay plain Parquet
     tu_meta = [k for k in store if k.startswith("trip_updates/")]
     assert not tu_meta  # no trip_update entities -> no file at all
-
-
-def test_rematerializing_an_old_date_defers_geoparquet_while_newer_is_unstamped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Ordering rule: an old date re-materialized after release while a newer
-    date of the same feed-table is still unpatched is written as plain
-    Parquet, unstamped, so plain glob readers never see geometry in an older
-    file ahead of a newer file without it."""
-    b64 = compaction.encode_base64url("https://example.com/feed")
-    newer = f"vehicle_positions/date=2026-07-05/base64url={b64}/data.parquet"
-    feed = gtfs_realtime_pb2.FeedMessage()
-    feed.header.gtfs_realtime_version = "2.0"
-    e = feed.entity.add()
-    e.id = "v1"
-    e.vehicle.position.latitude = 40.0
-    e.vehicle.position.longitude = -75.0
-    store = {"a.pb": feed.SerializeToString(), newer: b"pre-release file"}
-    monkeypatch.setattr(compaction, "list_pb_files", lambda *_a, **_k: ["a.pb"])
-    monkeypatch.setattr(GCSResource, "get_client", lambda _self: _FakeClient(store))
-    UPLOAD_METADATA.pop(newer, None)  # the newer file carries no stamp
-    gcs = GCSResource(protobuf_bucket="pb", parquet_bucket="pq")
-    context = dg.build_asset_context(partition_key=PARTITION)  # date 2026-07-01
-    spec = (
-        compaction.TableSpec(
-            "vehicle_positions", VEHICLE_POSITIONS_SCHEMA, compaction.extract_vehicle_positions
-        ),
-    )
-    results = compaction.compact_feed_tables(context, gcs, "vehicle_positions", spec)
-    _value, metadata = results["vehicle_positions"]
-    assert metadata["geoparquet_deferred"] is True
-    assert "geometry_rows" not in metadata
-    name = f"vehicle_positions/date=2026-07-01/base64url={b64}/data.parquet"
-    pf = pq.ParquetFile(io.BytesIO(store[name]))
-    assert "geometry" not in pf.schema_arrow.names
-    assert b"geo" not in (pf.metadata.metadata or {})
-    assert UPLOAD_METADATA[name] is None  # unstamped: the patch job owns it
-
-    # once the newer date is stamped, the same re-materialization is GeoParquet
-    UPLOAD_METADATA[newer] = {STAMP_KEY: STAMP_VALUE}
-    compaction.compact_feed_tables(context, gcs, "vehicle_positions", spec)
-    pf = pq.ParquetFile(io.BytesIO(store[name]))
-    assert pf.schema_arrow.names[-1] == "geometry"
-    assert UPLOAD_METADATA[name] == {STAMP_KEY: STAMP_VALUE}

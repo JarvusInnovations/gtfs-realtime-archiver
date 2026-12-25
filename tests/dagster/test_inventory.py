@@ -389,9 +389,9 @@ def test_geoparquet_check_fails_while_any_spatial_file_is_unstamped(
         "oldest_unstamped_date": "2026-08-01",
         "newest_unstamped_date": "2026-08-01",
         "feed_tables": 1,
-        "unsafe_feed_tables": 0,
+        "mixed_feed_tables": 0,
     }
-    assert evaluation.metadata["unsafe_feed_tables"].value == 0
+    assert evaluation.metadata["mixed_feed_tables"].value == 0
     assert coverage["stops"]["remaining"] == 0
     assert coverage["shapes"]["remaining"] == 1
     [mat] = result.asset_materializations_for_node("bucket_inventory")
@@ -421,16 +421,26 @@ def test_geoparquet_check_passes_on_empty_parquet_bucket(
     assert check_evaluation(result, GEOPARQUET_CHECK).passed
 
 
-def test_geoparquet_check_names_unsafe_feed_tables(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An older date stamped while a newer date is not breaks plain glob
-    readers; the check calls it out (the count must always be 0)."""
+def test_geoparquet_check_reports_mixed_feed_tables_as_information(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older date stamped while a newer date is not (the mixed state,
+    expected while the patch runs) is reported, not a failure of its own:
+    pass/fail is only "every file stamped"."""
     old = parquet_object("vehicle_positions", HTTPS_URL, date(2026, 8, 1))
     new = parquet_object("vehicle_positions", HTTPS_URL, DAY)
     result, _ = materialize_inventory(monkeypatch, {}, {**old, **new}, stamped=[*old])
     evaluation = check_evaluation(result, GEOPARQUET_CHECK)
-    assert not evaluation.passed
-    assert evaluation.metadata["unsafe_feed_tables"].value == 1
-    assert evaluation.metadata["unsafe"].value == {
+    assert not evaluation.passed  # because one file is unstamped
+    assert evaluation.metadata["unstamped_count"].value == 1
+    assert evaluation.metadata["mixed_feed_tables"].value == 1
+    assert evaluation.metadata["mixed"].value == {
         "vehicle_positions": [encode_base64url(HTTPS_URL)]
     }
-    assert evaluation.description.startswith("UNSAFE")
+    assert "mixed" in evaluation.description
+
+    # all stamped: green, mixed is necessarily 0
+    result, _ = materialize_inventory(monkeypatch, {}, {**old, **new}, stamped=[*old, *new])
+    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
+    assert evaluation.passed
+    assert evaluation.metadata["mixed_feed_tables"].value == 0

@@ -92,40 +92,15 @@ def stamp_metadata(object_metadata: dict[str, str] | None = None) -> dict[str, s
     return {**(object_metadata or {}), STAMP_KEY: STAMP_VALUE}
 
 
-def feed_table_glob(table: str, base64url: str) -> str:
-    """Server-side match_glob for every date of one feed-table."""
-    return f"{table}/date=*/base64url={base64url}/data.parquet"
-
-
-def newer_unstamped_dates(bucket: Any, table: str, day: str, base64url: str) -> list[str]:
-    """Dates newer than `day` of this feed-table whose file lacks the stamp.
-
-    Writing GeoParquet for `day` while any of these exist would leave an
-    older file with `geometry` ahead of a newer one without it, which breaks
-    plain (non-union_by_name) glob readers (§ Ordering in the spec)."""
-    dates = []
-    for blob in bucket.list_blobs(
-        prefix=f"{table}/date=", match_glob=feed_table_glob(table, base64url)
-    ):
-        match = SPATIAL_OBJECT_PATTERN.match(blob.name)
-        if (
-            match
-            and match.group("base64url") == base64url
-            and match.group("date") > day
-            and not is_stamped(blob.metadata)
-        ):
-            dates.append(match.group("date"))
-    return sorted(dates)
-
-
 @dataclass
 class TableCoverage:
     """Stamp coverage for one spatial table, from one bucket listing.
 
-    A feed-table (one table, one feed) is UNSAFE when some date is stamped
-    while a newer date is not: a plain glob read takes its schema from the
-    oldest file, and fails when that file has `geometry` and a later one
-    does not. The count must always be 0."""
+    A feed-table (one table, one feed) is MIXED when some date is stamped
+    while a newer date is not. A plain glob read (no union_by_name) takes its
+    schema from the oldest file and fails when that file has `geometry` and a
+    later one does not. Expected, and accepted, while the patch runs; it is
+    reported as information, not a failure."""
 
     total: int = 0
     stamped: int = 0
@@ -142,7 +117,7 @@ class TableCoverage:
     def feed_tables(self) -> int:
         return len(self._feeds)
 
-    def unsafe_feeds(self) -> list[str]:
+    def mixed_feeds(self) -> list[str]:
         return sorted(
             b64
             for b64, (oldest_stamped, newest_unstamped) in self._feeds.items()
@@ -150,8 +125,8 @@ class TableCoverage:
         )
 
     @property
-    def unsafe(self) -> int:
-        return len(self.unsafe_feeds())
+    def mixed(self) -> int:
+        return len(self.mixed_feeds())
 
     def add(self, day: str, stamped: bool, base64url: str = "") -> None:
         self.total += 1
@@ -176,7 +151,7 @@ class TableCoverage:
             "oldest_unstamped_date": self.oldest_unstamped,
             "newest_unstamped_date": self.newest_unstamped,
             "feed_tables": self.feed_tables,
-            "unsafe_feed_tables": self.unsafe,
+            "mixed_feed_tables": self.mixed,
         }
 
 
@@ -203,8 +178,8 @@ class GeoParquetCoverage:
         return sum(t.remaining for t in self.by_table.values())
 
     @property
-    def unsafe(self) -> int:
-        return sum(t.unsafe for t in self.by_table.values())
+    def mixed(self) -> int:
+        return sum(t.mixed for t in self.by_table.values())
 
     @property
     def oldest_unstamped(self) -> str | None:

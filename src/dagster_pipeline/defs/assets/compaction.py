@@ -17,11 +17,9 @@ from google.transit import gtfs_realtime_pb2
 
 from dagster_pipeline.defs.assets.geoparquet import (
     GEO_METADATA_KEY,
-    GEOMETRY_COLUMN,
     GEOMETRY_SPECS,
     GeometryStats,
     geo_metadata_json,
-    newer_unstamped_dates,
     parquet_writer_kwargs,
     stamp_metadata,
     with_geometry,
@@ -1301,31 +1299,6 @@ def compact_feed_tables(
         for spec in tables
         if spec.table_name in GEOMETRY_SPECS
     }
-    # Ordering rule (specs/behaviors/geoparquet.md § Ordering): a plain glob
-    # read takes its schema from a feed-table's OLDEST file, so an older file
-    # must never gain `geometry` while a newer one lacks it. Re-materializing
-    # an old date whose feed-table still has a newer unstamped file therefore
-    # writes plain Parquet (no geometry, no geo, no stamp) and leaves the file
-    # to the history patch, which patches newest first.
-    geoparquet_deferred: dict[str, list[str]] = {}
-    for table_name in list(geometry_specs):
-        newer = newer_unstamped_dates(parquet_bucket, table_name, date, feed_url_encoded)
-        if newer:
-            geoparquet_deferred[table_name] = newer
-            del geometry_specs[table_name]
-            context.log.warning(
-                f"{table_name} {date}: {len(newer)} newer date(s) of this feed are not yet "
-                f"GeoParquet (newest {newer[-1]}); writing plain Parquet so plain glob "
-                "readers stay safe. Run the geoparquet-patch job."
-            )
-    write_schemas = {
-        spec.table_name: (
-            spec.schema.remove(spec.schema.get_field_index(GEOMETRY_COLUMN))
-            if spec.table_name in geoparquet_deferred
-            else spec.schema
-        )
-        for spec in tables
-    }
     geometry_stats = {name: GeometryStats() for name in geometry_specs}
     files_failed = 0
     loop_completed = False
@@ -1369,8 +1342,7 @@ def compact_feed_tables(
                 if not records:
                     continue
                 try:
-                    write_schema = write_schemas[spec.table_name]
-                    batch = pa.Table.from_pylist(records, schema=write_schema)
+                    batch = pa.Table.from_pylist(records, schema=spec.schema)
                     batch_geometry_stats = None
                     if spec.table_name in geometry_specs:
                         batch, batch_geometry_stats = with_geometry(
@@ -1380,8 +1352,8 @@ def compact_feed_tables(
                     if writer is None:
                         writer = pq.ParquetWriter(
                             buffers[spec.table_name],
-                            write_schema,
-                            **parquet_writer_kwargs(write_schema),
+                            spec.schema,
+                            **parquet_writer_kwargs(spec.schema),
                         )
                         writers[spec.table_name] = writer
                     writer.write_table(batch)
@@ -1476,11 +1448,6 @@ def compact_feed_tables(
         }
         if spec.table_name in geometry_stats:
             metadata.update(geometry_stats[spec.table_name].as_metadata())
-        if spec.table_name in geoparquet_deferred:
-            metadata["geoparquet_deferred"] = True
-            metadata["geoparquet_deferred_newer_unstamped"] = len(
-                geoparquet_deferred[spec.table_name]
-            )
         if writers[spec.table_name] is None:
             context.log.info(f"No {spec.table_name} records extracted for feed {feed_key}")
         else:

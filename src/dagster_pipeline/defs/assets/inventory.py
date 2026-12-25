@@ -415,30 +415,24 @@ GEOPARQUET_CHECK = "geoparquet_complete"
 def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult:
     """ERROR while any vehicle_positions/stops/shapes file lacks the
     GeoParquet object stamp: red until the history patch is done, and red
-    again if a regression ever writes an unstamped file. Any UNSAFE
-    feed-table (an older date stamped while a newer one is not, which breaks
-    plain glob readers) is called out first; that count must always be 0."""
-    unsafe = {name: cov.unsafe_feeds() for name, cov in coverage.by_table.items() if cov.unsafe}
+    again if a regression ever writes an unstamped file. Pass/fail is only
+    "every file stamped". Feed-tables in the MIXED state (an older date
+    stamped while a newer one is not; plain glob readers without
+    union_by_name can fail on them) are reported as information."""
+    mixed = {name: cov.mixed_feeds() for name, cov in coverage.by_table.items() if cov.mixed}
     metadata: dict[str, Any] = {
         "unstamped_count": coverage.remaining,
         "oldest_unstamped_date": coverage.oldest_unstamped or "",
-        "unsafe_feed_tables": coverage.unsafe,
-        "unsafe": dg.MetadataValue.json(unsafe),
+        "mixed_feed_tables": coverage.mixed,
+        "mixed": dg.MetadataValue.json(mixed),
         "coverage": dg.MetadataValue.json(coverage.as_dict()),
     }
-    if coverage.unsafe:
-        return dg.AssetCheckResult(
-            check_name=GEOPARQUET_CHECK,
-            passed=False,
-            severity=dg.AssetCheckSeverity.ERROR,
-            metadata=metadata,
-            description=(
-                f"UNSAFE: {coverage.unsafe} feed-table(s) have an older date stamped while a "
-                "newer date is not; plain glob reads of those feeds fail. Run the "
-                "geoparquet-patch job (it patches newest first) for them."
-            ),
-        )
     if coverage.remaining:
+        mixed_note = (
+            f" {coverage.mixed} feed-table(s) are mixed (older date stamped, newer not)."
+            if coverage.mixed
+            else ""
+        )
         return dg.AssetCheckResult(
             check_name=GEOPARQUET_CHECK,
             passed=False,
@@ -447,6 +441,7 @@ def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult
             description=(
                 f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp, "
                 f"oldest {coverage.oldest_unstamped}; run the geoparquet-patch Cloud Run job."
+                + mixed_note
             ),
         )
     return dg.AssetCheckResult(check_name=GEOPARQUET_CHECK, passed=True, metadata=metadata)
