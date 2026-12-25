@@ -26,8 +26,10 @@ from the bucket itself.
 - The history patch (`python -m dagster_pipeline.geoparquet_patch`): one-off,
   restartable, verify-then-conditionally-replace rewrite of existing files from
   themselves, with `status` / `dry-run` / `patch` commands, run as ONE Cloud
-  Run job with many tasks sharded by a stable hash of the object name
-  (`CLOUD_RUN_TASK_INDEX`/`COUNT`, or `--shard i/n`); the job, its service
+  Run job with many tasks sharded by a stable hash of the FEED-TABLE
+  (`(table, base64url)`; `CLOUD_RUN_TASK_INDEX`/`COUNT`, or `--shard i/n`),
+  patching each feed-table strictly newest date first and stopping it at the
+  first failure; the job, its service
   account (object access on the parquet bucket only) and no schedule in
   `tf/geoparquet_patch.tf` (owner addition; not applied). Not a Dagster job.
 - Tracking progress (owner addition during the build): the `geoparquet`
@@ -35,6 +37,11 @@ from the bucket itself.
   metadata-only stamping of already-valid files, a read-only `status` command
   (JSON with `--json`), per-table coverage on `bucket_inventory`, and the
   `geoparquet_complete` asset check.
+- The ordering rule (owner addition after a consumer-safety finding): plain
+  glob readers take the oldest file's schema, so a feed-table gains `geometry`
+  newest date first; compaction defers GeoParquet when re-materializing an old
+  date whose feed-table still has a newer unstamped file; `status` and the check
+  count unsafe feed-tables.
 - Spec corrections where the 1.1 text or the code disagreed with the draft
   spec; README; size measured on real data.
 
@@ -75,11 +82,19 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 - [x] Patch job tests: skip-if-stamped (no read), valid-unstamped stamped in
       place, verification failure leaves the file untouched, generation
       precondition path, dry run, every pre-existing column byte-for-byte equal
-- [x] Sharding: shards partition the listing disjointly and stably, env and
-      `--shard` both work, every object is patched exactly once across tasks,
-      a rerun task is a no-op, a failing file makes the task exit non-zero
-- [x] `status` command (one listing per table, JSON), coverage metadata and
-      the `geoparquet_complete` check (red with count and oldest date, green
+- [x] Sharding by feed-table: shards partition feed-tables disjointly and
+      stably, every date of a feed-table lands in one shard, env and `--shard`
+      both work, every object is patched exactly once across tasks, a rerun
+      task is a no-op, a failing file makes the task exit non-zero
+- [x] Ordering: dates patched newest first with a re-list before each; a newer
+      unstamped file written meanwhile is patched before anything older; a
+      verification failure or a changed-underneath file stops the feed-table
+      and leaves every older date untouched (bucket never unsafe); compaction
+      re-materializing an old date with a newer unstamped date writes plain,
+      unstamped Parquet, and GeoParquet once the newer date is stamped
+- [x] `status` command (one listing per table, JSON, unsafe feed-table
+      count), coverage metadata and the `geoparquet_complete` check (red with
+      count, oldest date and any unsafe feed-tables named first, green
       when stamped)
 - [x] Field-coverage manifest and BigQuery DDL parity tests updated; the
       Cloud Run job in tofu; `tofu fmt` and `tofu validate` clean (no apply)
@@ -125,8 +140,15 @@ the geometry column was 5.91 MB with dictionary encoding and 4.75 MB without
 Nearline, 91.9 GB Coldline), 198 `stops` (3.8 GB) and 214 `shapes` (9.8 GB)
 files since 2026-08-06; 5,854 objects, about 277 GB, none stamped. At the
 local rates above the patch is roughly 48 hours of single-threaded work
-(about 40 of it `vehicle_positions`), about 1.5 hours per task across 32
-Cloud Run tasks; it is restartable. Storage grows by
+(about 40 of it `vehicle_positions`). Sharding by feed-table makes the
+largest feed the floor on wall time: its 299 files, 57.0 GB, are patched in
+order by one task, about 8.7 hours at our measured 0.55 s/MB (about 6 hours
+at the prototype's 0.385 s/MB without verification), and two large feeds can
+hash to the same task (the largest pair would be about 13.7 hours). With
+object sharding it would have been about 1.5 hours per task across 32 tasks.
+The feed sizes, from one listing on 2026-12-25: 22 `vehicle_positions` feeds
+(largest 57.0, 32.7, 24.6, 22.1 GB), 4 `shapes` (6.7, 2.1, 1.0 GB, tiny), 3
+`stops` (2.7, 1.0 GB, tiny); 0 unsafe feed-tables. It is restartable. Storage grows by
 about 57 GB. Bills that follow from the bucket's tiers: retrieval of 75 GB
 Nearline and 92 GB Coldline, and early-deletion charges for objects inside
 their minimum duration (about 1,283 Coldline objects, 59 GB, and 551 Nearline
@@ -178,22 +200,36 @@ is the rollback window for a bad patch, and roughly the bucket's patched bytes
 # 1. Status, read-only, from anywhere
 uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous --json
 
-# 2. Canary: one feed, one week, one task
+# 2. Canary: one feed, its most recent week, one task (newest first; there
+#    is no end date, because every newer date must be patched first anyway)
 gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
-  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
+  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,<a week ago>"
 
-# 3. Full run: 32 tasks; rerun any failed task, or the whole job, safely
-gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
+# 3. Full run: 16 tasks (bounded by 29 feed-tables); rerun any task safely
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 16 --args patch
 ```
 
-The tofu has the job's defaults (32 tasks, 32 in parallel, 1 vCPU / 4 GiB,
-6-hour task timeout, one retry, default args `dry-run`). Note that the
+The tofu has the job's defaults (16 tasks, 16 in parallel, 1 vCPU / 4 GiB,
+24-hour task timeout to cover the largest feed, one retry, default args
+`dry-run`). Note that the
 release's `deploy.yaml` runs a full `tofu apply`, so releasing this PR creates
 the job and its service account; they stay idle until executed.
 
 **Spec corrections** are in the spec commit message and summarized in the PR.
 The owner's tracking addition (stamp, status, coverage, check) arrived mid-build
 and is built in this PR.
+
+**Ordering (owner's consumer-safety finding, DuckDB 2.0.1).** A plain glob
+read without `union_by_name` takes the oldest file's schema; it ignores a
+column only newer files have, and fails ("schema mismatch in glob") when the
+oldest has a column a newer file lacks. Built: feed-table sharding,
+newest-first with a re-list before every file, stop on failure or change,
+`--end-date` removed (a newest bound cannot be honoured safely), unsafe counts
+in `status` and the check. For compaction I chose deferral over the suggested
+"write GeoParquet and flag it": re-materializing an old date while a newer date
+of its feed-table is unstamped writes plain, unstamped Parquet, so the hazard is
+never created, and the patch brings the file up in order later. Cost: one
+glob-filtered listing per spatial table per compaction run.
 
 **Build notes.** The draft spec's patch job was first built as a Dagster op;
 the owner then moved it to a sharded Cloud Run job to keep it out of Dagster's
