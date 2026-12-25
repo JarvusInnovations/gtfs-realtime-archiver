@@ -26,9 +26,10 @@ and stay authoritative.
 They get no `geometry` column and no `geo` metadata, and stay plain Parquet.
 
 Code: `src/dagster_pipeline/defs/assets/geoparquet.py` (geometry, metadata,
-stamp, coverage), `compaction.py` (new days), `defs/geoparquet_patch.py` (the
-history patch job and its status mode), `geoparquet_status.py` (read-only
-status CLI), and the coverage check on `bucket_inventory` (`inventory.py`).
+stamp, coverage), `compaction.py` (new days), `geoparquet_patch.py` (the
+history patch and its status report, a CLI), `tf/geoparquet_patch.tf` (the
+Cloud Run job that runs it), and the coverage check on `bucket_inventory`
+(`inventory.py`).
 
 ## The geometry column
 
@@ -146,14 +147,25 @@ produce the same bytes of geometry at many times the cost, because the
 geometry depends on nothing the parquet file lacks. (It also could not reach
 files older than the 365-day raw retention.)
 
-The patch job (`geoparquet_patch_job`, one op with run config):
+The patch (`python -m dagster_pipeline.geoparquet_patch`):
 
-- Has three modes: `dry_run` (the default) only counts what it would do;
-  `patch` does it; `status` reports coverage and touches nothing
-  (§ Tracking progress).
+- Has three commands: `dry-run` only counts what it would do; `patch` does
+  it; `status` reports coverage and touches nothing (§ Tracking progress).
+- Runs as **one Cloud Run job with many tasks** (`geoparquet-patch` in
+  `us-central1`, where the parquet bucket lives), with its own service account
+  whose only grant is object read/write on the parquet bucket. It is not a
+  Dagster job and starts no Dagster runs, so it adds nothing to Dagster's run
+  history. The job's default arguments are a dry run.
+- **Shards** the listing: each task takes the objects whose name hashes (first
+  8 bytes of SHA-256, modulo the task count) to its index, read from
+  `CLOUD_RUN_TASK_INDEX` and `CLOUD_RUN_TASK_COUNT`, or from `--shard i/n` when
+  run by hand. The hash is stable across processes, so tasks never collide and
+  any task can be rerun alone. A task exits non-zero when any of its files
+  failed.
 - Works one object at a time over
   `gs://{parquet bucket}/{feed_type}/date=*/base64url=*/data.parquet` for the
-  three tables, with an optional date range (inclusive) and feed filter.
+  three tables, with optional table, date range (inclusive) and feed filters
+  applied before sharding. A canary is one feed, one week, one task.
 - **Skips** a file whose object carries the stamp, from the listing alone, so it
   is restartable and safe to run over days compaction has already written the
   new way. An unstamped file is checked by reading only its footer (two ranged
@@ -187,8 +199,11 @@ The patch job (`geoparquet_patch_job`, one op with run config):
 - Never creates a file where none exists (a day and feed with zero records has
   no file) and never deletes one.
 
-It is run by an operator, not on a schedule, best from the deployed Dagster
-instance so the bytes never leave Google Cloud. Its run summary counts files
+It is run by an operator, not on a schedule, from the Cloud Run job so the
+bytes never leave Google Cloud. Replaced generations are not lost at once: the
+parquet bucket has a 7-day soft-delete policy, so the pre-patch object can be
+restored for a week (and is billed for that week). Each task prints a JSON
+summary that counts files
 seen, patched, stamped in place, would-patch and would-stamp (dry run),
 skipped as already done, skipped as changed underneath, and failed
 (verification or an unreadable footer), with the failures named. The run log is
@@ -207,12 +222,11 @@ logs.
   same upload as the content**, so content and stamp cannot disagree. A file
   found already valid but unstamped is stamped by a metadata-only patch under
   the generation precondition, without a rewrite.
-- **Status.** The patch job's `status` mode does one bucket listing per table
-  (listings carry object metadata) and reports, per table: total files,
-  stamped, remaining, and the oldest and newest unstamped dates. It logs a
-  table and returns the same figures as JSON run metadata. The same report is
-  available without Dagster, read-only and machine-readable:
-  `uv run python -m dagster_pipeline.geoparquet_status --bucket <parquet bucket> [--json] [--anonymous]`
+- **Status.** `status` does one bucket listing per table (listings carry
+  object metadata) and reports, per table: total files, stamped, remaining,
+  and the oldest and newest unstamped dates, as a table or, with `--json`, as
+  JSON. It is read-only and needs no Dagster:
+  `uv run python -m dagster_pipeline.geoparquet_patch status --bucket <parquet bucket> [--json] [--anonymous]`
   (`--anonymous` works because the bucket is public).
 - **Daily coverage.** `bucket_inventory` already lists the whole parquet
   bucket once a day. It counts the stamp from that same listing and records

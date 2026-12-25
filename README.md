@@ -357,23 +357,31 @@ Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~
 
 ### GeoParquet history patch
 
-`geoparquet_patch_job` is a one-off operator job (no schedule) that rewrites
-existing `vehicle_positions`, `stops` and `shapes` files as GeoParquet from
-their own columns, verifies every original column is unchanged, and replaces
-each object only if it has not changed since it was read. Run it from the
-deployed Dagster instance so the bytes stay inside Google Cloud. Its `mode` is
-`dry_run` (default, counts only), `patch`, or `status`:
+A one-off patch rewrites existing `vehicle_positions`, `stops` and `shapes`
+files as GeoParquet from their own columns, verifies every original column is
+unchanged, and replaces each object only if it has not changed since it was
+read. It runs as one Cloud Run job, `geoparquet-patch` (`tf/geoparquet_patch.tf`),
+with many tasks; each task takes a stable hash shard of the objects, so tasks
+never collide and any task can be rerun. It is not a Dagster job. Commands are
+`status`, `dry-run` (the job's default) and `patch`:
 
 ```bash
-uv run dg launch --job geoparquet_patch_job --config-json '{"ops": {"geoparquet_patch": {"config": {"mode": "status"}}}}'
-uv run dg launch --job geoparquet_patch_job --config-json '{"ops": {"geoparquet_patch": {"config": {"mode": "patch", "start_date": "2026-01-01", "end_date": "2026-01-31"}}}}'
+# Canary: one feed, one week, one task
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
+  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
+
+# Full run: 32 tasks, each taking 1/32 of the objects
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
+
+# By hand, one shard (CLOUD_RUN_TASK_INDEX/COUNT are read when --shard is absent)
+uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/32
 ```
 
 Progress lives in the bucket: every GeoParquet object carries the custom
-metadata `geoparquet: 1.1.0`. Check it any time, read-only, without Dagster:
+metadata `geoparquet: 1.1.0`. Check it any time, read-only:
 
 ```bash
-uv run python -m dagster_pipeline.geoparquet_status --bucket parquet.gtfsrt.io --anonymous [--json]
+uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous [--json]
 ```
 
 The `geoparquet_complete` asset check on `bucket_inventory` stays red until
