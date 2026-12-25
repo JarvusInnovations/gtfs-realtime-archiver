@@ -7,17 +7,16 @@ column is unchanged, and replace the object only if its generation is still
 the one that was read.
 
 Runs as ONE Cloud Run job with many tasks (tf/geoparquet_patch.tf), never on
-a schedule and never through Dagster. Each task owns whole FEED-TABLES (a
-stable hash of (table, base64url) modulo CLOUD_RUN_TASK_COUNT equals
-CLOUD_RUN_TASK_INDEX, or --shard i/n by hand), so tasks never collide, any
-task can be rerun, and each feed-table is patched strictly newest date first:
-a plain glob reader takes its schema from the oldest file, so an older file
-must never gain `geometry` while a newer one lacks it. Progress lives in the bucket: every file written as
+a schedule and never through Dagster: each task takes the objects whose
+stable name hash falls in its shard (CLOUD_RUN_TASK_INDEX of
+CLOUD_RUN_TASK_COUNT, or --shard i/n by hand), so tasks never collide and
+any task can be rerun. Each task works newest date first, so the oldest
+files (which plain glob readers take their schema from) change last. Progress lives in the bucket: every file written as
 GeoParquet carries the object stamp (STAMP_KEY), counted by `status`.
 
     python -m dagster_pipeline.geoparquet_patch status  [--json] [--anonymous]
-    python -m dagster_pipeline.geoparquet_patch dry-run [--table T] [--feed-url U] [--start-date D] [--shard i/n]
-    python -m dagster_pipeline.geoparquet_patch patch   [--table T] [--feed-url U] [--start-date D] [--shard i/n]
+    python -m dagster_pipeline.geoparquet_patch dry-run [filters] [--shard i/n]
+    python -m dagster_pipeline.geoparquet_patch patch   [filters] [--shard i/n]
 """
 
 import argparse
@@ -27,8 +26,9 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any, Protocol
 
 import pyarrow as pa
@@ -44,7 +44,6 @@ from dagster_pipeline.defs.assets.geoparquet import (
     GeometryStats,
     GeoParquetCoverage,
     TableGeometryStats,
-    feed_table_glob,
     geo_metadata_json,
     is_stamped,
     parquet_writer_kwargs,
@@ -192,15 +191,7 @@ def read_footer_metadata(blob: _Blob, size: int) -> pq.FileMetaData:
     return pq.read_metadata(io.BytesIO(PARQUET_MAGIC + footer + tail))
 
 
-DONE = "done"
-STAMPED = "stamped"
-PATCHED = "patched"
-WOULD_STAMP = "would_stamp"
-WOULD_PATCH = "would_patch"
-CHANGED = "changed"
-FAILED = "failed"
-# Outcomes that stop a feed-table: its older dates are left untouched.
-STOP_OUTCOMES = frozenset({CHANGED, FAILED})
+MODES = ("dry_run", "patch", "status")
 
 
 @dataclass
@@ -217,8 +208,6 @@ class PatchSummary:
     bytes_before: int = 0
     bytes_after: int = 0
     failures: list[str] = field(default_factory=list)
-    feed_tables: int = 0
-    stopped: list[str] = field(default_factory=list)
     geometry: TableGeometryStats = field(default_factory=TableGeometryStats)
 
     def as_metadata(self) -> dict[str, Any]:
@@ -235,10 +224,17 @@ class PatchSummary:
             "bytes_before": self.bytes_before,
             "bytes_after": self.bytes_after,
             "failures": self.failures,
-            "feed_tables": self.feed_tables,
-            "feed_tables_stopped": self.stopped,
             "geometry": self.geometry.as_metadata(),
         }
+
+
+def _dates(start: str, end: str) -> Iterator[str]:
+    day, last = date.fromisoformat(start), date.fromisoformat(end)
+    if last < day:
+        raise ValueError(f"end_date {end} is before start_date {start}")
+    while day <= last:
+        yield day.isoformat()
+        day += timedelta(days=1)
 
 
 @dataclass(frozen=True)
@@ -263,16 +259,10 @@ class Shard:
         count = int(environ.get("CLOUD_RUN_TASK_COUNT", "1"))
         return cls.parse(f"{index}/{count}")
 
-    def owns(self, key: str) -> bool:
+    def owns(self, object_name: str) -> bool:
         """Stable across processes and Python versions (unlike hash())."""
-        digest = hashlib.sha256(key.encode()).digest()
+        digest = hashlib.sha256(object_name.encode()).digest()
         return int.from_bytes(digest[:8], "big") % self.count == self.index
-
-
-def feed_table_key(table: str, base64url: str) -> str:
-    """The shard key: one task owns every date of a feed-table, so it can
-    patch them strictly newest first (§ Ordering in the spec)."""
-    return f"{table}/{base64url}"
 
 
 WHOLE = Shard(0, 1)
@@ -283,46 +273,32 @@ def _date_of(blob: _Blob) -> str:
     return match.group("date") if match else ""
 
 
-def list_feed_tables(
+def list_patch_targets(
     client: Any,
     bucket_name: str,
     table_name: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
     feed_url: str | None = None,
     shard: Shard = WHOLE,
-) -> dict[str, list[_Blob]]:
-    """One listing of `{table}/date=`, grouped by feed (base64url) and kept
-    to the feed-tables this shard owns; each group sorted NEWEST FIRST.
-    Listings carry custom metadata, so the stamp check costs no request."""
+) -> Iterator[_Blob]:
+    """This shard's `{table}/date=*/base64url=*/data.parquet` objects from ONE
+    listing of the table, optionally limited to dates in
+    [start_date, end_date] (either bound optional) and one feed. Listings
+    carry each object's custom metadata, so the stamp check costs no request."""
     only = encode_base64url(feed_url) if feed_url else None
-    groups: dict[str, list[_Blob]] = {}
     for blob in client.list_blobs(bucket_name, prefix=f"{table_name}/date="):
         match = SPATIAL_OBJECT_PATTERN.match(blob.name)
         if not match or match.group("table") != table_name:
             continue
-        b64 = match.group("base64url")
-        if only and b64 != only:
+        day = match.group("date")
+        if (start_date and day < start_date) or (end_date and day > end_date):
             continue
-        if not shard.owns(feed_table_key(table_name, b64)):
+        if only and match.group("base64url") != only:
             continue
-        groups.setdefault(b64, []).append(blob)
-    for blobs in groups.values():
-        blobs.sort(key=_date_of, reverse=True)
-    return dict(sorted(groups.items()))
-
-
-def _list_one_feed_table(
-    client: Any, bucket_name: str, table_name: str, base64url: str
-) -> list[_Blob]:
-    blobs = [
-        b
-        for b in client.list_blobs(
-            bucket_name,
-            prefix=f"{table_name}/date=",
-            match_glob=feed_table_glob(table_name, base64url),
-        )
-        if (m := SPATIAL_OBJECT_PATTERN.match(b.name)) and m.group("base64url") == base64url
-    ]
-    return sorted(blobs, key=_date_of, reverse=True)
+        if not shard.owns(blob.name):
+            continue
+        yield blob
 
 
 def _stamp_in_place(bucket: Any, listed: _Blob) -> None:
@@ -339,14 +315,13 @@ def patch_object(
     table_name: str,
     summary: PatchSummary,
     log: Callable[[str], None],
-) -> str:
-    """Patch one object, recording the outcome in `summary` and returning it:
-    done, stamped, patched, would_stamp, would_patch, changed or failed."""
+) -> None:
+    """Patch one object, recording the outcome in `summary`."""
     summary.seen += 1
     # The stamp is the record: a stamped object is done, with no read.
     if is_stamped(listed.metadata):
         summary.skipped_done += 1
-        return DONE
+        return
     generation = listed.generation
     size = int(listed.size or 0)
     # Reads are pinned to the listed generation, so a file re-materialized
@@ -357,45 +332,45 @@ def patch_object(
     except NotFound:
         summary.skipped_changed += 1
         log(f"changed underneath (gone before read): {listed.name}")
-        return CHANGED
+        return
     except Exception as e:
         summary.failed += 1
         summary.failures.append(f"{listed.name}: unreadable footer: {e}")
         log(f"FAILED (footer): {listed.name}: {e}")
-        return FAILED
+        return
     if is_geoparquet(footer):
         # Valid GeoParquet without the stamp (written by anything that did
         # not stamp it): stamp it in place, never rewrite it.
         if summary.dry_run:
             summary.would_stamp += 1
-            return WOULD_STAMP
+            return
         try:
             _stamp_in_place(bucket, listed)
         except (PreconditionFailed, NotFound):
             summary.skipped_changed += 1
             log(f"changed underneath (generation moved), not stamped: {listed.name}")
-            return CHANGED
+            return
         summary.stamped_only += 1
         log(f"stamped (already GeoParquet): {listed.name}")
-        return STAMPED
+        return
     if summary.dry_run:
         summary.would_patch += 1
         summary.bytes_before += size
-        return WOULD_PATCH
+        return
 
     try:
         data = pinned.download_as_bytes()
     except NotFound:
         summary.skipped_changed += 1
         log(f"changed underneath (gone before download): {listed.name}")
-        return CHANGED
+        return
     try:
         patched = patch_parquet_bytes(data, table_name)
     except Exception as e:
         summary.failed += 1
         summary.failures.append(f"{listed.name}: {type(e).__name__}: {e}")
         log(f"FAILED verification, left untouched: {listed.name}: {e}")
-        return FAILED
+        return
 
     target = bucket.blob(listed.name)
     # Keep the object's tier and serving metadata (a patched file stays in
@@ -414,13 +389,12 @@ def patch_object(
     except PreconditionFailed:
         summary.skipped_changed += 1
         log(f"changed underneath (generation moved), not overwritten: {listed.name}")
-        return CHANGED
+        return
     summary.patched += 1
     summary.bytes_before += len(data)
     summary.bytes_after += len(patched.data)
     summary.geometry.add(table_name, patched.stats)
     log(f"patched {listed.name}: {len(data)} -> {len(patched.data)} bytes")
-    return PATCHED
 
 
 def _check_tables(tables: Iterable[str]) -> list[str]:
@@ -431,103 +405,37 @@ def _check_tables(tables: Iterable[str]) -> list[str]:
     return names
 
 
-def patch_feed_table(
-    client: Any,
-    bucket: Any,
-    bucket_name: str,
-    table_name: str,
-    base64url: str,
-    listing: list[_Blob],
-    summary: PatchSummary,
-    log: Callable[[str], None],
-    start_date: str | None = None,
-) -> None:
-    """Patch one feed-table strictly NEWEST FIRST, one date at a time.
-
-    Before each file the feed-table is listed again and the newest unstamped
-    date is taken, so an older date is only ever patched once every newer
-    date is stamped, even if compaction wrote an unstamped file meanwhile or
-    a previous run stopped part-way. A file that fails or changed underneath
-    stops the feed-table: nothing older is touched, so no plain glob reader
-    ever sees an older file with `geometry` ahead of a newer one without.
-    `start_date` is the oldest date to patch; there is no newest bound,
-    because every newer date has to be patched first anyway."""
-    summary.feed_tables += 1
-    key = feed_table_key(table_name, base64url)
-    for blob in listing:
-        if is_stamped(blob.metadata):
-            summary.seen += 1
-            summary.skipped_done += 1
-
-    def pending(blobs: list[_Blob]) -> list[_Blob]:
-        return [
-            b
-            for b in blobs
-            if not is_stamped(b.metadata) and (start_date is None or _date_of(b) >= start_date)
-        ]
-
-    if summary.dry_run:
-        # Nothing changes, so one listing gives the order.
-        for blob in pending(listing):
-            outcome = patch_object(bucket, blob, table_name, summary, log)
-            if outcome in STOP_OUTCOMES:
-                summary.stopped.append(f"{key}: stopped at {_date_of(blob)} ({outcome})")
-                return
-        return
-
-    attempted: set[tuple[str, int | None]] = set()
-    current = listing
-    while True:
-        todo = pending(current)
-        if not todo:
-            return
-        newest = todo[0]
-        if (newest.name, newest.generation) in attempted:
-            summary.stopped.append(f"{key}: no progress at {_date_of(newest)}")
-            log(f"STOPPED {key}: {newest.name} still unstamped after an attempt")
-            return
-        attempted.add((newest.name, newest.generation))
-        outcome = patch_object(bucket, newest, table_name, summary, log)
-        if outcome in STOP_OUTCOMES:
-            left = len(todo) - 1
-            summary.stopped.append(
-                f"{key}: stopped at {_date_of(newest)} ({outcome}); "
-                f"{left} older unstamped date(s) left untouched"
-            )
-            log(f"STOPPED {key} at {_date_of(newest)} ({outcome}); {left} older left")
-            return
-        current = _list_one_feed_table(client, bucket_name, table_name, base64url)
-
-
 def patch_bucket(
     client: Any,
     bucket_name: str,
     tables: Iterable[str] = PATCH_TABLES,
     start_date: str | None = None,
+    end_date: str | None = None,
     feed_url: str | None = None,
     dry_run: bool = True,
     log: Callable[[str], None] = lambda _msg: None,
     shard: Shard = WHOLE,
 ) -> PatchSummary:
-    """Patch every feed-table this shard owns, each newest date first.
-    Restartable: stamped files are skipped from the listing alone. Never
-    creates or deletes an object."""
+    """Patch this shard's files one object at a time, NEWEST DATE FIRST across
+    all tables and feeds, from one listing per table taken at the start, so
+    all tasks sweep from the newest dates toward the oldest together and the
+    oldest files change last. A failed or changed-underneath file is counted
+    and the task carries on. Restartable: stamped files are skipped from the
+    listing alone. Never creates or deletes an object."""
+    if start_date and end_date and end_date < start_date:
+        raise ValueError(f"end_date {end_date} is before start_date {start_date}")
     summary = PatchSummary(dry_run=dry_run)
     bucket = client.bucket(bucket_name)
-    for table_name in _check_tables(tables):
-        groups = list_feed_tables(client, bucket_name, table_name, feed_url, shard)
-        for base64url, listing in groups.items():
-            patch_feed_table(
-                client,
-                bucket,
-                bucket_name,
-                table_name,
-                base64url,
-                listing,
-                summary,
-                log,
-                start_date,
-            )
+    targets = [
+        (table_name, listed)
+        for table_name in _check_tables(tables)
+        for listed in list_patch_targets(
+            client, bucket_name, table_name, start_date, end_date, feed_url, shard
+        )
+    ]
+    targets.sort(key=lambda t: (_date_of(t[1]), t[1].name), reverse=True)
+    for table_name, listed in targets:
+        patch_object(bucket, listed, table_name, summary, log)
     return summary
 
 
@@ -544,17 +452,18 @@ def coverage_status(
 
 
 def format_status(coverage: GeoParquetCoverage) -> str:
-    """Human-readable status table. `unsafe` must always be 0."""
+    """Human-readable status table. `mixed` counts feed-tables with an older
+    date stamped while a newer one is not: expected while the patch runs."""
     header = (
         f"{'table':<18} {'total':>8} {'stamped':>8} {'remaining':>9} "
-        f"{'feeds':>6} {'unsafe':>6}  oldest..newest unstamped"
+        f"{'feeds':>6} {'mixed':>6}  oldest..newest unstamped"
     )
     lines = [header]
     for name, cov in coverage.by_table.items():
         span = f"{cov.oldest_unstamped}..{cov.newest_unstamped}" if cov.oldest_unstamped else "-"
         lines.append(
             f"{name:<18} {cov.total:>8} {cov.stamped:>8} {cov.remaining:>9} "
-            f"{cov.feed_tables:>6} {cov.unsafe:>6}  {span}"
+            f"{cov.feed_tables:>6} {cov.mixed:>6}  {span}"
         )
     return "\n".join(lines)
 
@@ -581,10 +490,8 @@ def _parser() -> argparse.ArgumentParser:
         if name == "status":
             cmd.add_argument("--anonymous", action="store_true", help="list without credentials")
             continue
-        cmd.add_argument(
-            "--start-date",
-            help="oldest date to patch (YYYY-MM-DD); every newer date is patched first",
-        )
+        cmd.add_argument("--start-date", help="inclusive YYYY-MM-DD, with --end-date")
+        cmd.add_argument("--end-date", help="inclusive YYYY-MM-DD, with --start-date")
         cmd.add_argument("--feed-url", help="limit to one feed (its URL)")
         cmd.add_argument(
             "--shard",
@@ -622,6 +529,7 @@ def main(argv: list[str] | None = None, client: Any = None) -> int:
         args.bucket,
         tables=tables,
         start_date=args.start_date,
+        end_date=args.end_date,
         feed_url=args.feed_url,
         dry_run=args.command == "dry-run",
         log=log,
