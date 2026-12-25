@@ -361,20 +361,24 @@ A one-off patch rewrites existing `vehicle_positions`, `stops` and `shapes`
 files as GeoParquet from their own columns, verifies every original column is
 unchanged, and replaces each object only if it has not changed since it was
 read. It runs as one Cloud Run job, `geoparquet-patch` (`tf/geoparquet_patch.tf`),
-with many tasks; each task takes a stable hash shard of the objects, so tasks
-never collide and any task can be rerun. It is not a Dagster job. Commands are
+with many tasks; each task owns whole feed-tables (a stable hash of table and
+feed), so tasks never collide and any task can be rerun, and patches each
+feed's dates strictly newest first, stopping that feed at the first failure.
+That order keeps plain glob reads (without `union_by_name`) working: they take
+the oldest file's schema, so a feed's oldest file must be the last to gain
+`geometry`. It is not a Dagster job. Commands are
 `status`, `dry-run` (the job's default) and `patch`:
 
 ```bash
-# Canary: one feed, one week, one task
+# Canary: one feed, its most recent week, one task
 gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
-  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
+  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,<a week ago>"
 
-# Full run: 32 tasks, each taking 1/32 of the objects
-gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
+# Full run: 16 tasks (parallelism is bounded by the 29 feed-tables)
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 16 --args patch
 
 # By hand, one shard (CLOUD_RUN_TASK_INDEX/COUNT are read when --shard is absent)
-uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/32
+uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/16
 ```
 
 Progress lives in the bucket: every GeoParquet object carries the custom
