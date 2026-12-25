@@ -80,6 +80,24 @@ gs://parquet.gtfsrt.io/
 
 The `base64url` partition uniquely identifies each feed by its URL. Parquet files are compacted daily for efficient analytics queries.
 
+**GeoParquet**: `vehicle_positions`, `stops` and `shapes` files are
+[GeoParquet 1.1](https://geoparquet.org). Their last column, `geometry`, is a
+WKB Point (from longitude/latitude) or LineString (from `encoded_polyline`),
+NULL when the coordinates are missing or out of range; the scalar columns are
+unchanged. DuckDB 1.5+ reads it as `GEOMETRY` with no setup:
+
+```sql
+LOAD spatial;  -- only for the ST_ functions
+SELECT vehicle_id, ST_X(geometry) AS lon, ST_Y(geometry) AS lat
+FROM read_parquet('http://parquet.gtfsrt.io/vehicle_positions/date=2026-12-23/base64url=<feed>/data.parquet');
+```
+
+GeoPandas (`geopandas.read_parquet`) and QGIS/GDAL open the files as spatial
+data too. In BigQuery the column is `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a
+`GEOGRAPHY`. Files written before this change gain the column when the one-off
+patch job rewrites them; until then, read across days with `union_by_name`.
+See [specs/behaviors/geoparquet.md](specs/behaviors/geoparquet.md).
+
 ## Developer Quickstart
 
 ### Prerequisites
@@ -336,6 +354,30 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 ```
 
 Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered.
+
+### GeoParquet history patch
+
+`geoparquet_patch_job` is a one-off operator job (no schedule) that rewrites
+existing `vehicle_positions`, `stops` and `shapes` files as GeoParquet from
+their own columns, verifies every original column is unchanged, and replaces
+each object only if it has not changed since it was read. Run it from the
+deployed Dagster instance so the bytes stay inside Google Cloud. Its `mode` is
+`dry_run` (default, counts only), `patch`, or `status`:
+
+```bash
+uv run dg launch --job geoparquet_patch_job --config-json '{"ops": {"geoparquet_patch": {"config": {"mode": "status"}}}}'
+uv run dg launch --job geoparquet_patch_job --config-json '{"ops": {"geoparquet_patch": {"config": {"mode": "patch", "start_date": "2026-01-01", "end_date": "2026-01-31"}}}}'
+```
+
+Progress lives in the bucket: every GeoParquet object carries the custom
+metadata `geoparquet: 1.1.0`. Check it any time, read-only, without Dagster:
+
+```bash
+uv run python -m dagster_pipeline.geoparquet_status --bucket parquet.gtfsrt.io --anonymous [--json]
+```
+
+The `geoparquet_complete` asset check on `bucket_inventory` stays red until
+every spatial file is stamped.
 
 ### Environment
 
