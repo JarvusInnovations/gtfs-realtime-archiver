@@ -98,7 +98,8 @@ gtfs-realtime-archiver/
 │   │   └── health.py       # Health/metrics HTTP server
 │   └── dagster_pipeline/   # Data processing pipeline
 │       ├── definitions.py  # Dagster definitions entry point
-│       └── defs/           # Pipeline definitions
+│       ├── geoparquet_status.py # Read-only CLI: GeoParquet stamp coverage per table
+│       └── defs/           # Pipeline definitions (incl. geoparquet_patch.py, the one-off history patch job)
 ├── tests/                  # pytest test suite
 │   ├── conftest.py         # Shared fixtures
 │   ├── test_*.py           # Module-specific tests
@@ -293,6 +294,8 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 # Launch all assets for a partition
 uv run dg launch --partition "2026-01-01|gtfs.example.com/feed"
 ```
+
+**GeoParquet history patch**: `geoparquet_patch_job` (modes `dry_run` default, `patch`, `status`) brings pre-GeoParquet files up from themselves; progress is the `geoparquet` object stamp, read with `uv run python -m dagster_pipeline.geoparquet_status --bucket parquet.gtfsrt.io --anonymous` or the `geoparquet_complete` check on `bucket_inventory`. Never run `patch` against the real bucket without the owner's go (specs/behaviors/geoparquet.md).
 
 Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered. To find and backfill partitions compaction missed, see "Backfilling a missing partition" in the `dagster-api` skill.
 
