@@ -415,12 +415,29 @@ GEOPARQUET_CHECK = "geoparquet_complete"
 def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult:
     """ERROR while any vehicle_positions/stops/shapes file lacks the
     GeoParquet object stamp: red until the history patch is done, and red
-    again if a regression ever writes an unstamped file."""
+    again if a regression ever writes an unstamped file. Any UNSAFE
+    feed-table (an older date stamped while a newer one is not, which breaks
+    plain glob readers) is called out first; that count must always be 0."""
+    unsafe = {name: cov.unsafe_feeds() for name, cov in coverage.by_table.items() if cov.unsafe}
     metadata: dict[str, Any] = {
         "unstamped_count": coverage.remaining,
         "oldest_unstamped_date": coverage.oldest_unstamped or "",
+        "unsafe_feed_tables": coverage.unsafe,
+        "unsafe": dg.MetadataValue.json(unsafe),
         "coverage": dg.MetadataValue.json(coverage.as_dict()),
     }
+    if coverage.unsafe:
+        return dg.AssetCheckResult(
+            check_name=GEOPARQUET_CHECK,
+            passed=False,
+            severity=dg.AssetCheckSeverity.ERROR,
+            metadata=metadata,
+            description=(
+                f"UNSAFE: {coverage.unsafe} feed-table(s) have an older date stamped while a "
+                "newer date is not; plain glob reads of those feeds fail. Run the "
+                "geoparquet-patch job (it patches newest first) for them."
+            ),
+        )
     if coverage.remaining:
         return dg.AssetCheckResult(
             check_name=GEOPARQUET_CHECK,

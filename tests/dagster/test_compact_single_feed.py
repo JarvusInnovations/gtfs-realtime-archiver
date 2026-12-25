@@ -9,6 +9,7 @@ cannot silently reintroduce the empty-partition bug.
 """
 
 import io
+from types import SimpleNamespace
 from typing import Any
 
 import dagster as dg
@@ -45,6 +46,14 @@ class _FakeBucket:
 
     def blob(self, name: str) -> _FakeBlob:
         return _FakeBlob(self._store, name)
+
+    def list_blobs(self, prefix: str = "", **_kwargs: Any) -> list[SimpleNamespace]:
+        # compaction's ordering check lists the feed-table's other dates
+        return [
+            SimpleNamespace(name=n, metadata=None)
+            for n in sorted(self._store)
+            if n.startswith(prefix)
+        ]
 
 
 class _FakeClient:

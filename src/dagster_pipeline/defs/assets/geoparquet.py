@@ -78,7 +78,7 @@ STAMP_VALUE = GEOPARQUET_VERSION
 
 SPATIAL_OBJECT_PATTERN = re.compile(
     r"^(?P<table>vehicle_positions|stops|shapes)"
-    r"/date=(?P<date>\d{4}-\d{2}-\d{2})/base64url=[A-Za-z0-9_-]+/data\.parquet$"
+    r"/date=(?P<date>\d{4}-\d{2}-\d{2})/base64url=(?P<base64url>[A-Za-z0-9_-]+)/data\.parquet$"
 )
 
 
@@ -92,24 +92,77 @@ def stamp_metadata(object_metadata: dict[str, str] | None = None) -> dict[str, s
     return {**(object_metadata or {}), STAMP_KEY: STAMP_VALUE}
 
 
+def feed_table_glob(table: str, base64url: str) -> str:
+    """Server-side match_glob for every date of one feed-table."""
+    return f"{table}/date=*/base64url={base64url}/data.parquet"
+
+
+def newer_unstamped_dates(bucket: Any, table: str, day: str, base64url: str) -> list[str]:
+    """Dates newer than `day` of this feed-table whose file lacks the stamp.
+
+    Writing GeoParquet for `day` while any of these exist would leave an
+    older file with `geometry` ahead of a newer one without it, which breaks
+    plain (non-union_by_name) glob readers (§ Ordering in the spec)."""
+    dates = []
+    for blob in bucket.list_blobs(
+        prefix=f"{table}/date=", match_glob=feed_table_glob(table, base64url)
+    ):
+        match = SPATIAL_OBJECT_PATTERN.match(blob.name)
+        if (
+            match
+            and match.group("base64url") == base64url
+            and match.group("date") > day
+            and not is_stamped(blob.metadata)
+        ):
+            dates.append(match.group("date"))
+    return sorted(dates)
+
+
 @dataclass
 class TableCoverage:
-    """Stamp coverage for one spatial table, from one bucket listing."""
+    """Stamp coverage for one spatial table, from one bucket listing.
+
+    A feed-table (one table, one feed) is UNSAFE when some date is stamped
+    while a newer date is not: a plain glob read takes its schema from the
+    oldest file, and fails when that file has `geometry` and a later one
+    does not. The count must always be 0."""
 
     total: int = 0
     stamped: int = 0
     oldest_unstamped: str | None = None
     newest_unstamped: str | None = None
+    # base64url -> [oldest stamped date, newest unstamped date]
+    _feeds: dict[str, list[str | None]] = field(default_factory=dict, repr=False)
 
     @property
     def remaining(self) -> int:
         return self.total - self.stamped
 
-    def add(self, day: str, stamped: bool) -> None:
+    @property
+    def feed_tables(self) -> int:
+        return len(self._feeds)
+
+    def unsafe_feeds(self) -> list[str]:
+        return sorted(
+            b64
+            for b64, (oldest_stamped, newest_unstamped) in self._feeds.items()
+            if oldest_stamped and newest_unstamped and oldest_stamped < newest_unstamped
+        )
+
+    @property
+    def unsafe(self) -> int:
+        return len(self.unsafe_feeds())
+
+    def add(self, day: str, stamped: bool, base64url: str = "") -> None:
         self.total += 1
+        feed = self._feeds.setdefault(base64url, [None, None])
         if stamped:
             self.stamped += 1
+            if feed[0] is None or day < feed[0]:
+                feed[0] = day
             return
+        if feed[1] is None or day > feed[1]:
+            feed[1] = day
         if self.oldest_unstamped is None or day < self.oldest_unstamped:
             self.oldest_unstamped = day
         if self.newest_unstamped is None or day > self.newest_unstamped:
@@ -122,6 +175,8 @@ class TableCoverage:
             "remaining": self.remaining,
             "oldest_unstamped_date": self.oldest_unstamped,
             "newest_unstamped_date": self.newest_unstamped,
+            "feed_tables": self.feed_tables,
+            "unsafe_feed_tables": self.unsafe,
         }
 
 
@@ -138,12 +193,18 @@ class GeoParquetCoverage:
         match = SPATIAL_OBJECT_PATTERN.match(name)
         if not match:
             return False
-        self.by_table[match.group("table")].add(match.group("date"), is_stamped(object_metadata))
+        self.by_table[match.group("table")].add(
+            match.group("date"), is_stamped(object_metadata), match.group("base64url")
+        )
         return True
 
     @property
     def remaining(self) -> int:
         return sum(t.remaining for t in self.by_table.values())
+
+    @property
+    def unsafe(self) -> int:
+        return sum(t.unsafe for t in self.by_table.values())
 
     @property
     def oldest_unstamped(self) -> str | None:
