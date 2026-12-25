@@ -6,6 +6,7 @@ ifGenerationMatch path, the stamp and the skip rules are exercised without
 any bucket.
 """
 
+import fnmatch
 import hashlib
 import io
 import json
@@ -295,12 +296,14 @@ class FakeStore:
         return FakeBucket(self)
 
     # client interface
-    def list_blobs(self, _bucket: str, prefix: str = "") -> list[Listed]:
-        self.list_prefixes.append(prefix)
+    def list_blobs(
+        self, _bucket: str, prefix: str = "", match_glob: str | None = None
+    ) -> list[Listed]:
+        self.list_prefixes.append(prefix if match_glob is None else f"{prefix}|{match_glob}")
         return [
             Listed(n, o.generation, len(o.data), o.metadata, o.storage_class, o.content_type)
             for n, o in sorted(self.objects.items())
-            if n.startswith(prefix)
+            if n.startswith(prefix) and (match_glob is None or fnmatch.fnmatchcase(n, match_glob))
         ]
 
 
@@ -308,8 +311,10 @@ class FakeClient:
     def __init__(self, store: FakeStore) -> None:
         self.store = store
 
-    def list_blobs(self, bucket: str, prefix: str = "") -> list[Listed]:
-        return self.store.list_blobs(bucket, prefix)
+    def list_blobs(
+        self, bucket: str, prefix: str = "", match_glob: str | None = None
+    ) -> list[Listed]:
+        return self.store.list_blobs(bucket, prefix, match_glob)
 
     def bucket(self, _name: str) -> FakeBucket:
         return self.store.bucket
@@ -453,25 +458,18 @@ def test_dry_run_counts_and_writes_nothing() -> None:
     assert all(call["start"] is not None for call in store.downloads)
 
 
-def test_date_range_and_feed_filter_limit_the_listing() -> None:
+def test_start_date_and_feed_filter() -> None:
+    """--start-date is the oldest date to patch; there is no newest bound,
+    because newer dates must be patched first. Other feeds are untouched."""
     store = FakeStore()
     other = "https://other.example.com/vp"
     for day in ("2026-06-30", "2026-07-01", "2026-07-02", "2026-07-03"):
         store.put(_vp_name(day), b"x", metadata={STAMP_KEY: STAMP_VALUE})
         store.put(_vp_name(day, other), b"x", metadata={STAMP_KEY: STAMP_VALUE})
-    summary = _run(
-        store,
-        tables=["vehicle_positions"],
-        start_date="2026-07-01",
-        end_date="2026-07-02",
-        feed_url=FEED,
-    )
-    assert summary.seen == 2
-    b64 = encode_base64url(FEED)
-    assert store.list_prefixes == [
-        f"vehicle_positions/date=2026-07-01/base64url={b64}/",
-        f"vehicle_positions/date=2026-07-02/base64url={b64}/",
-    ]
+    summary = _run(store, tables=["vehicle_positions"], start_date="2026-07-01", feed_url=FEED)
+    assert summary.feed_tables == 1
+    assert summary.seen == 4  # stamped dates are counted as done, none read
+    assert store.downloads == []
 
 
 def test_non_spatial_table_is_refused() -> None:
@@ -515,6 +513,9 @@ def test_status_counts_from_one_listing_per_table() -> None:
             "remaining": 2,
             "oldest_unstamped_date": "2026-07-01",
             "newest_unstamped_date": "2026-07-05",
+            "feed_tables": 1,
+            # 2026-07-03 is stamped while the newer 2026-07-05 is not
+            "unsafe_feed_tables": 1,
         },
         "stops": {
             "total": 1,
@@ -522,6 +523,8 @@ def test_status_counts_from_one_listing_per_table() -> None:
             "remaining": 1,
             "oldest_unstamped_date": "2026-08-06",
             "newest_unstamped_date": "2026-08-06",
+            "feed_tables": 1,
+            "unsafe_feed_tables": 0,
         },
         "shapes": {
             "total": 0,
@@ -529,6 +532,8 @@ def test_status_counts_from_one_listing_per_table() -> None:
             "remaining": 0,
             "oldest_unstamped_date": None,
             "newest_unstamped_date": None,
+            "feed_tables": 0,
+            "unsafe_feed_tables": 0,
         },
     }
     assert store.downloads == []
@@ -560,20 +565,31 @@ def test_status_cli_anonymous_client(
 # ---- sharding and the CLI -----------------------------------------------
 
 
-def test_shards_partition_the_listing_disjointly_and_stably() -> None:
-    names = [
-        _vp_name(f"2026-07-{d:02d}", f"https://f{f}.example.com/vp")
-        for d in range(1, 29)
-        for f in range(5)
-    ]
-    owners = [[n for n in names if gp.Shard(i, 7).owns(n)] for i in range(7)]
-    flat = [n for shard in owners for n in shard]
-    assert sorted(flat) == sorted(names)  # every object exactly once
-    assert all(owners)  # 140 names over 7 shards: none empty
-    # stable: a sha256 of the name, not Python's per-process hash()
-    assert gp.Shard(3, 7).owns(names[0]) == (
-        int.from_bytes(hashlib.sha256(names[0].encode()).digest()[:8], "big") % 7 == 3
-    )
+FEEDS = [f"https://f{f}.example.com/vp" for f in range(9)]
+
+
+def test_shards_are_by_feed_table_disjoint_and_stable() -> None:
+    keys = [gp.feed_table_key(t, encode_base64url(f)) for t in gp.PATCH_TABLES for f in FEEDS]
+    owners = [[k for k in keys if gp.Shard(i, 5).owns(k)] for i in range(5)]
+    assert sorted(k for shard in owners for k in shard) == sorted(keys)  # each exactly once
+    # stable: sha256 of "table/base64url", not Python's per-process hash()
+    key = keys[0]
+    expected = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big") % 5
+    assert gp.Shard(expected, 5).owns(key)
+    # every date of a feed-table lands in the same shard
+    store = FakeStore()
+    for d in range(1, 8):
+        for f in FEEDS:
+            store.put(_vp_name(f"2026-07-{d:02d}", f), b"x")
+    for i in range(5):
+        groups = gp.list_feed_tables(
+            FakeClient(store), BUCKET, "vehicle_positions", shard=gp.Shard(i, 5)
+        )
+        for b64, blobs in groups.items():
+            assert len(blobs) == 7
+            assert gp.Shard(i, 5).owns(gp.feed_table_key("vehicle_positions", b64))
+            dates = [gp._date_of(b) for b in blobs]
+            assert dates == sorted(dates, reverse=True)  # newest first
 
 
 def test_shard_from_cloud_run_env_and_flag() -> None:
@@ -587,27 +603,108 @@ def test_shard_from_cloud_run_env_and_flag() -> None:
             gp.Shard.parse(bad)
 
 
-def _many_files(store: FakeStore, n: int = 12) -> list[str]:
+def _feed_days(store: FakeStore, feed: str = FEED, days: int = 6) -> list[str]:
     names = []
-    for d in range(1, n + 1):
-        name = _vp_name(f"2026-07-{d:02d}")
+    for d in range(1, days + 1):
+        name = _vp_name(f"2026-07-{d:02d}", feed)
         store.put(name, _old_vp_file([[(-75.0, 40.0)]]))
         names.append(name)
     return names
 
 
+def test_patch_goes_newest_first_one_date_at_a_time() -> None:
+    store = FakeStore()
+    names = _feed_days(store)
+    summary = _run(store, dry_run=False)
+    assert summary.patched == 6
+    assert store.uploads == list(reversed(names))  # newest date first, oldest last
+    # every step re-lists the feed-table before the next (older) date
+    assert sum("|" in p for p in store.list_prefixes) == 6
+
+
+def test_newer_unstamped_date_written_meanwhile_is_patched_before_older(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compaction (pre-release code) writes an unstamped file for a NEWER
+    date while the patch works: it is patched before anything older."""
+    store = FakeStore()
+    names = _feed_days(store, days=3)
+    newer = _vp_name("2026-07-09")
+    real_patch = gp.patch_parquet_bytes
+    calls: list[int] = []
+
+    def patch_and_inject(data: bytes, table: str) -> gp.PatchedFile:
+        calls.append(1)
+        if len(calls) == 1:
+            store.put(newer, _old_vp_file([[(-75.0, 40.0)]]))
+        return real_patch(data, table)
+
+    monkeypatch.setattr(gp, "patch_parquet_bytes", patch_and_inject)
+    _run(store, dry_run=False)
+    assert store.uploads == [names[2], newer, names[1], names[0]]
+
+
+def test_failure_stops_the_feed_table_before_older_dates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore()
+    names = _feed_days(store, days=4)
+    other = _feed_days(store, "https://other.example.com/vp", days=2)
+    real_verify = gp.verify_patch
+    failing_name = names[2]  # 2026-07-03, the second newest
+    current: dict[str, str] = {}
+    real_download = FakeBlob.download_as_bytes
+
+    def tracking_download(
+        self: FakeBlob, start: int | None = None, end: int | None = None
+    ) -> bytes:
+        current["name"] = self.name
+        return real_download(self, start, end)
+
+    def verify(original: Any, patched: Any) -> None:
+        if current["name"] == failing_name:
+            raise gp.PatchVerificationError("differs")
+        real_verify(original, patched)
+
+    monkeypatch.setattr(FakeBlob, "download_as_bytes", tracking_download)
+    monkeypatch.setattr(gp, "verify_patch", verify)
+    summary = _run(store, dry_run=False)
+    assert summary.failed == 1
+    # newest date patched; the failing date and everything older untouched
+    assert names[3] in store.uploads
+    assert not {names[0], names[1], names[2]} & set(store.uploads)
+    assert len(summary.stopped) == 1 and "2026-07-03" in summary.stopped[0]
+    assert "2 older" in summary.stopped[0]
+    # another feed-table carries on
+    assert set(other) <= set(store.uploads)
+    # and the bucket is never left unsafe
+    assert gp.coverage_status(FakeClient(store), BUCKET).unsafe == 0
+
+
+def test_changed_underneath_stops_the_feed_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FakeStore()
+    names = _feed_days(store, days=3)
+    real_patch = gp.patch_parquet_bytes
+
+    def patch_while_rewritten(data: bytes, table: str) -> gp.PatchedFile:
+        result = real_patch(data, table)
+        store.put(names[2], b"rewritten", metadata={})  # newest moved, still unstamped
+        return result
+
+    monkeypatch.setattr(gp, "patch_parquet_bytes", patch_while_rewritten)
+    summary = _run(store, dry_run=False)
+    assert summary.skipped_changed == 1
+    assert store.uploads == []
+    assert "changed" in summary.stopped[0]
+
+
 def test_cli_patch_by_shard_covers_everything_once(capsys: pytest.CaptureFixture[str]) -> None:
     store = FakeStore()
-    names = _many_files(store)
+    names = [n for f in FEEDS[:4] for n in _feed_days(store, f, days=3)]
     patched = 0
     for i in range(3):
-        assert (
-            gp.main(
-                ["patch", "--bucket", BUCKET, "--shard", f"{i}/3", "--json"],
-                client=FakeClient(store),
-            )
-            == 0
-        )
+        argv = ["patch", "--bucket", BUCKET, "--shard", f"{i}/3", "--json"]
+        assert gp.main(argv, client=FakeClient(store)) == 0
         summary = json.loads(capsys.readouterr().out)
         assert summary["shard"] == f"{i}/3"
         patched += summary["files_patched"]
@@ -623,14 +720,20 @@ def test_cli_reads_shard_from_cloud_run_env(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = FakeStore()
-    names = _many_files(store)
+    for f in FEEDS:
+        _feed_days(store, f, days=2)
     monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "0")
     monkeypatch.setenv("CLOUD_RUN_TASK_COUNT", "4")
     assert gp.main(["dry-run", "--bucket", BUCKET, "--json"], client=FakeClient(store)) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["shard"] == "0/4"
     assert summary["dry_run"] is True
-    assert summary["files_would_patch"] == sum(gp.Shard(0, 4).owns(n) for n in names)
+    owned = sum(
+        gp.Shard(0, 4).owns(gp.feed_table_key("vehicle_positions", encode_base64url(f)))
+        for f in FEEDS
+    )
+    assert summary["feed_tables"] == owned
+    assert summary["files_would_patch"] == 2 * owned
     assert store.uploads == []
 
 
@@ -638,32 +741,22 @@ def test_cli_canary_filters_and_failure_exit_code(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = FakeStore()
-    _many_files(store)
+    _feed_days(store, days=10)
     store.put(_vp_name("2026-07-03", "https://other.example.com/vp"), b"x")
     argv = [
-        "patch",
-        "--bucket",
-        BUCKET,
-        "--table",
-        "vehicle_positions",
-        "--feed-url",
-        FEED,
-        "--start-date",
-        "2026-07-01",
-        "--end-date",
-        "2026-07-07",
-        "--shard",
-        "0/1",
-        "--json",
-    ]
+        "patch", "--bucket", BUCKET, "--table", "vehicle_positions", "--feed-url", FEED,
+        "--start-date", "2026-07-04", "--shard", "0/1", "--json",
+    ]  # fmt: skip
     assert gp.main(argv, client=FakeClient(store)) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert summary["files_seen"] == 7 and summary["files_patched"] == 7
+    assert summary["files_patched"] == 7  # 07-10 back to 07-04, newest first
 
     def failing_verify(*_a: Any, **_k: Any) -> None:
         raise gp.PatchVerificationError("boom")
 
     monkeypatch.setattr(gp, "verify_patch", failing_verify)
-    argv[argv.index("2026-07-07")] = "2026-07-08"
+    argv[argv.index("2026-07-04")] = "2026-07-01"
     assert gp.main(argv, client=FakeClient(store)) == 2
-    assert json.loads(capsys.readouterr().out)["files_failed"] == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["files_failed"] == 1  # 07-03 fails; 07-02 and 07-01 never tried
+    assert out["feed_tables_stopped"]
