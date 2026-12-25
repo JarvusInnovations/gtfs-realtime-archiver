@@ -27,6 +27,9 @@ the completeness audit in `inventory.py` (`tests/dagster/test_inventory.py`).
 - Output: one `data.parquet` per table under
   `{feed_type}/date=…/base64url=…/` (zstd), per the
   [published layout](published-artifacts.md#rt-parquet-tables-hive-layout).
+  `vehicle_positions`, `stops` and `shapes` are written as GeoParquet 1.1 (a
+  last `geometry` column and the `geo` file metadata) and their objects carry
+  the `geoparquet` stamp; see [geoparquet.md](geoparquet.md).
 
 ## Failure handling
 
@@ -119,6 +122,10 @@ detector until then.
 | `shapes` | one row per entity per snapshot |
 | `stops` | one row per entity per snapshot |
 
+`vehicle_positions`, `shapes` and `stops` are GeoParquet files (WKB
+`geometry` column, `geo` metadata); the other three stay plain Parquet
+([geoparquet.md](geoparquet.md)).
+
 - The original three tables use the denormalized
   one-row-per-innermost-repeated-element grain (rationale and retrospective in
   DESIGN.md); the entity-grain tables added later (#95–#97) deliberately use
@@ -150,7 +157,8 @@ column families:
   `wheelchair_accessible`), position (`latitude`, `longitude`, `bearing`,
   `odometer`, `speed`), status (`current_stop_sequence`, `stop_id`,
   `current_status`, `timestamp`, `congestion_level`, `occupancy_status`,
-  `occupancy_percentage`), `modified_trip_*`, `multi_carriage_details_json`.
+  `occupancy_percentage`), `modified_trip_*`, `multi_carriage_details_json`,
+  `geometry`.
 - **trip_updates**: same trip/vehicle descriptors, update-level (`trip_delay`,
   `trip_timestamp`), `trip_properties_*`, `modified_trip_*`, and per-row
   stop-time fields (`stop_sequence`, `stop_id`, arrival/departure
@@ -165,10 +173,17 @@ column families:
   informed-entity fields, and the `*_translations_json` companions (#98).
 - **trip_modifications**: `selected_trips_json`, `start_times_json`,
   `service_dates_json`, `modifications_json`.
-- **shapes**: `shape_id`, `encoded_polyline` (Google encoded polyline).
+- **shapes**: `shape_id`, `encoded_polyline` (Google encoded polyline),
+  `geometry`.
 - **stops**: `stop_id`, `stop_lat`, `stop_lon`, `zone_id`, `parent_station`,
-  `stop_timezone`, `wheelchair_boarding`, `level_id`, and translated fields as
-  `*_translations_json` only.
+  `stop_timezone`, `wheelchair_boarding`, `level_id`, translated fields as
+  `*_translations_json` only, and `geometry`.
+- **Derived `geometry`** (last column of `vehicle_positions`, `shapes`,
+  `stops`): WKB Point or LineString computed only from the same row's
+  coordinate columns or polyline, NULL when they are absent or not a valid
+  position. It is the one column not fed by a protobuf field; the manifest
+  tests record it as derived (`DERIVED`), and `schemas.py` lists it in
+  `DERIVED_COLUMNS`. Rules in [geoparquet.md](geoparquet.md).
 
 Join keys across tables: `trip_modifications.entity_id` is the target of
 `modified_trip_modifications_id`; `Modification.service_alert_id` (inside
