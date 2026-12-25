@@ -57,7 +57,10 @@ gs://parquet.gtfsrt.io/{feed_type}/date={YYYY-MM-DD}/base64url={encoded}/data.pa
   progress is counted. Files written before the change gain the column, the key
   and the stamp when the one-off patch job rewrites them from themselves; until
   then a mix of files with and without `geometry` is normal, read with
-  `union_by_name`. Consumer search (in-repo surfaces, 2026-12-25): `site/`
+  `union_by_name`. Plain glob reads (no `union_by_name`) take the oldest
+  file's schema and fail if it has a column a newer file lacks, so a feed
+  always gains `geometry` from its newest date backwards
+  ([geoparquet.md § Ordering](geoparquet.md#ordering)). Consumer search (in-repo surfaces, 2026-12-25): `site/`
   examples are `SELECT *` / `read_parquet` and read the new column unchanged;
   `bucket_inventory` reads only row counts from footers; the BigQuery external
   tables declare `geometry` as `BYTES` in the same change.
