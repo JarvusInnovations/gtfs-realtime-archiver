@@ -96,6 +96,9 @@ GeoPandas (`geopandas.read_parquet`) and QGIS/GDAL open the files as spatial
 data too. In BigQuery the column is `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a
 `GEOGRAPHY`. Files written before this change gain the column when the one-off
 patch job rewrites them; until then, read across days with `union_by_name`.
+In the schedule area, each version's `stops.parquet` and `shapes.parquet` are
+GeoParquet too: a Point per row from `stop_lon`/`stop_lat` or
+`shape_pt_lon`/`shape_pt_lat` (a `shapes.txt` row is one point of a shape).
 See [specs/behaviors/geoparquet.md](specs/behaviors/geoparquet.md).
 
 ## Developer Quickstart
@@ -358,7 +361,8 @@ Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~
 ### GeoParquet history patch
 
 A one-off patch rewrites existing `vehicle_positions`, `stops` and `shapes`
-files as GeoParquet from their own columns, verifies every original column is
+files, and the schedule `stops.parquet` and `shapes.parquet` files (tables
+`schedule_stops` and `schedule_shapes`), as GeoParquet from their own columns, verifies every original column is
 unchanged, and replaces each object only if it has not changed since it was
 read. It runs as one Cloud Run job, `geoparquet-patch` (`tf/geoparquet_patch.tf`),
 with many tasks; each task takes a stable hash shard of the objects, so tasks
@@ -377,8 +381,16 @@ gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
 # Full run: 32 tasks, each taking 1/32 of the objects
 gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
 
+# Only the schedule files (all 32 tasks; schedule files have no date, so a date bound leaves them out)
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 \
+  --args "patch,--table,schedule_stops,--table,schedule_shapes"
+
 # By hand, one shard (CLOUD_RUN_TASK_INDEX/COUNT are read when --shard is absent)
 uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/32
+
+# Read-only from anywhere: dry-run and status take --anonymous
+uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --anonymous \
+  --table schedule_stops --table schedule_shapes
 ```
 
 Progress lives in the bucket: every GeoParquet object carries the custom

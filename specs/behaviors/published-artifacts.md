@@ -131,11 +131,21 @@ array string). Nullable: `system_id`, `system_name`, `schedule_url`,
 
 ```
 gs://parquet.gtfsrt.io/schedules/base64url={encoded}/_feed_digest={fingerprint}/
-    metadata.json + exploded per-file parquet (written by gtfs-digester)
+    metadata.json + exploded per-file parquet (written by gtfs-digester;
+    stops.parquet and shapes.parquet rewritten as GeoParquet before upload)
 ```
 
 - One immutable version directory per distinct feed fingerprint; ingestion is
-  idempotent (an existing fingerprint is never rewritten).
+  idempotent (an existing fingerprint is never rewritten). The one exception is
+  additive: the one-off GeoParquet patch rewrites existing `stops.parquet` and
+  `shapes.parquet` files from themselves, adding the column and leaving every
+  other column, the version's other files and `metadata.json` as they were.
+- **GeoParquet** (additive, see
+  [geoparquet.md § Schedule tables](geoparquet.md#schedule-tables)):
+  `stops.parquet` and `shapes.parquet` are GeoParquet 1.1, with a last
+  `geometry` column (a WKB Point per row, from the row's own coordinate
+  columns), the `geo` key in the file metadata and the `geoparquet: 1.1.0`
+  object stamp. Every other schedule file stays as gtfs-digester writes it.
 - `metadata.json` includes at least `schedule_url`, `_feed_digest`,
   `date_retrieved`, `feed_start_date`, `feed_end_date` — the fields
   `schedules.json` republishes.

@@ -12,6 +12,8 @@ import json
 import math
 import struct
 import tempfile
+import zipfile
+from pathlib import Path
 from typing import Any
 
 import dagster as dg
@@ -29,6 +31,10 @@ from dagster_pipeline.defs.assets.geoparquet import (
     STAMP_KEY,
     STAMP_VALUE,
     GeometryStats,
+    GeoParquetCoverage,
+    SpatialObject,
+    build_geometry,
+    coordinates_float64,
     decode_polyline,
     geo_metadata,
     is_valid_position,
@@ -36,6 +42,7 @@ from dagster_pipeline.defs.assets.geoparquet import (
     point_geometries,
     point_wkb,
     polyline_geometries,
+    spatial_object,
 )
 from dagster_pipeline.defs.assets.schemas import (
     SHAPES_SCHEMA,
@@ -192,7 +199,13 @@ def test_geometry_is_last_binary_column_of_spatial_schemas() -> None:
     for schema in (VEHICLE_POSITIONS_SCHEMA, STOPS_SCHEMA, SHAPES_SCHEMA):
         last = schema.field(len(schema) - 1)
         assert (last.name, last.type, last.nullable) == ("geometry", pa.binary(), True)
-    assert set(GEOMETRY_SPECS) == {"vehicle_positions", "stops", "shapes"}
+    assert set(GEOMETRY_SPECS) == {
+        "vehicle_positions",
+        "stops",
+        "shapes",
+        "schedule_stops",
+        "schedule_shapes",
+    }
 
 
 # ---- compaction writes GeoParquet ----------------------------------------
@@ -380,3 +393,180 @@ def test_compaction_writes_geoparquet_shapes_and_stops(
     # Non-spatial outputs stay plain Parquet
     tu_meta = [k for k in store if k.startswith("trip_updates/")]
     assert not tu_meta  # no trip_update entities -> no file at all
+
+
+# ---- schedule tables (specs/behaviors/geoparquet.md § Schedule tables) ----
+
+
+def test_text_coordinates_parse_blank_is_absent_and_junk_is_invalid() -> None:
+    text = pa.array(
+        ["39.9526", " -75.5 ", "+1", ".5", "1e1", "", "  ", None, "north", "1_0", "nan"]
+    )
+    values = coordinates_float64(text).to_pylist()
+    assert values[:5] == [39.9526, -75.5, 1.0, 0.5, 10.0]
+    assert values[5:8] == [None, None, None]  # blank or null: absent
+    # present but not a GTFS number: NaN, which the position rule rejects
+    assert all(math.isnan(v) for v in values[8:])
+    # numeric columns are widened exactly, as before
+    assert coordinates_float64(pa.array([1.5], pa.float32())).to_pylist() == [1.5]
+
+
+def test_text_point_geometries_counts() -> None:
+    lon = pa.array(["-75.0", "", "-75.0", "abc", "181"])
+    lat = pa.array(["40.0", "40.0", None, "40.0", "0"])
+    geoms, stats = point_geometries(lon, lat)
+    assert geoms.to_pylist() == [point_wkb(-75.0, 40.0), None, None, None, None]
+    assert (stats.with_geometry, stats.null_absent, stats.null_invalid) == (1, 2, 2)
+
+
+def test_missing_coordinate_columns_build_all_null_geometry() -> None:
+    table = pa.table({"stop_id": ["a", "b", "c"]})
+    geoms, stats = build_geometry(table, GEOMETRY_SPECS["schedule_stops"])
+    assert geoms.to_pylist() == [None, None, None]
+    assert (stats.null_absent, stats.bbox()) == (3, None)
+
+
+def test_spatial_object_names() -> None:
+    b64 = "aHR0cHM6Ly9leGFtcGxlLmNvbS9ndGZzLnppcA"
+    digest = "v1:" + "0" * 64
+    base = f"schedules/base64url={b64}/_feed_digest={digest}"
+    assert spatial_object(f"{base}/stops.parquet") == SpatialObject(
+        "schedule_stops", b64, None, digest
+    )
+    assert spatial_object(f"{base}/shapes.parquet") == SpatialObject(
+        "schedule_shapes", b64, None, digest
+    )
+    for not_spatial in ("routes.parquet", "stop_times.parquet", "metadata.json"):
+        assert spatial_object(f"{base}/{not_spatial}") is None
+    assert spatial_object("stops/date=2026-08-06/base64url=abc/data.parquet") == SpatialObject(
+        "stops", "abc", "2026-08-06", "2026-08-06"
+    )
+    assert spatial_object("trip_updates/date=2026-08-06/base64url=abc/data.parquet") is None
+
+
+def test_schedule_coverage_is_mixed_by_digest_and_has_no_dates() -> None:
+    coverage = GeoParquetCoverage()
+    base = "schedules/base64url=abc/_feed_digest="
+    stamp = {STAMP_KEY: STAMP_VALUE}
+    assert coverage.add_object(f"{base}v1:aa/stops.parquet", stamp)
+    assert coverage.add_object(f"{base}v1:bb/stops.parquet", None)
+    assert coverage.add_object(f"{base}v1:00/shapes.parquet", None)
+    assert coverage.add_object(f"{base}v1:bb/shapes.parquet", stamp)
+    assert not coverage.add_object(f"{base}v1:bb/routes.parquet", None)
+    stops = coverage.by_table["schedule_stops"]
+    assert (stops.total, stops.stamped, stops.mixed) == (2, 1, 1)  # aa stamped, bb not
+    assert stops.oldest_unstamped is None and stops.newest_unstamped is None
+    assert coverage.by_table["schedule_shapes"].mixed == 0  # the unstamped one sorts first
+    assert coverage.remaining == 2
+    assert coverage.oldest_unstamped is None
+
+
+# ---- schedule ingest writes GeoParquet -------------------------------------
+
+
+class _UploadBlob:
+    def __init__(self, uploads: list[tuple[str, bytes, str, dict[str, str] | None]], name: str):
+        self._uploads = uploads
+        self.name = name
+        self.metadata: dict[str, str] | None = None
+
+    def upload_from_file(self, fileobj: Any, content_type: str) -> None:
+        self._uploads.append((self.name, fileobj.read(), content_type, self.metadata))
+
+
+class _UploadBucket:
+    def __init__(self) -> None:
+        self.uploads: list[tuple[str, bytes, str, dict[str, str] | None]] = []
+
+    def blob(self, name: str) -> _UploadBlob:
+        return _UploadBlob(self.uploads, name)
+
+
+def _gtfs_zip() -> bytes:
+    files = {
+        "agency.txt": "agency_id,agency_name,agency_url,agency_timezone\n"
+        "a,Agency,https://example.com,America/New_York\n",
+        "routes.txt": "route_id,agency_id,route_short_name,route_type\nr1,a,1,3\n",
+        "stops.txt": "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+        "s1,One,39.9526,-75.1652,0\n"
+        "s2,Two,,,3\n"
+        "s3,Three,40.1,-75.2,0\n",
+        "shapes.txt": "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n"
+        "A,39.1,-75.1,1\n"
+        "A,39.2,-75.2,2\n"
+        "A,39.3,-75.3,10\n",
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text)
+    return out.getvalue()
+
+
+def test_schedule_ingest_writes_geoparquet_stops_and_shapes_only() -> None:
+    from gtfs_digester import GTFSArchive, write_exploded
+
+    from dagster_pipeline.defs.assets.schedule import write_schedule_version
+    from dagster_pipeline.geoparquet_patch import is_geoparquet, patch_parquet_bytes
+
+    archive = GTFSArchive.from_zip(_gtfs_zip())
+    bucket = _UploadBucket()
+    metadata, geometry = write_schedule_version(
+        archive,
+        bucket,
+        "abc",
+        schedule_url="https://example.com/gtfs.zip",
+        date_retrieved="2026-12-26T00:00:00Z",
+        source_sha256="0" * 64,
+    )
+    fp = archive.fingerprint.root_hash
+    prefix = f"schedules/base64url=abc/_feed_digest={fp}/"
+    names = [name.removeprefix(prefix) for name, *_ in bucket.uploads]
+    assert names == [
+        "agency.parquet",
+        "routes.parquet",
+        "shapes.parquet",
+        "stops.parquet",
+        "metadata.json",  # the commit marker, last
+    ]
+    uploaded = {
+        name.removeprefix(prefix): (data, ct, meta) for name, data, ct, meta in bucket.uploads
+    }
+
+    # what gtfs-digester alone writes for this archive
+    with tempfile.TemporaryDirectory() as tmp:
+        write_exploded(
+            archive,
+            base_path=tmp,
+            schedule_url="https://example.com/gtfs.zip",
+            date_retrieved="2026-12-26T00:00:00Z",
+            source_sha256="0" * 64,
+        )
+        digester = {p.name: p.read_bytes() for p in (Path(tmp) / f"_feed_digest={fp}").iterdir()}
+
+    for stem in ("stops", "shapes"):
+        data, content_type, meta = uploaded[f"{stem}.parquet"]
+        assert meta == {STAMP_KEY: STAMP_VALUE}
+        assert content_type == "application/octet-stream"
+        assert is_geoparquet(pq.read_metadata(io.BytesIO(data)))
+        # the same bytes the history patch makes from the digester's file
+        assert data == patch_parquet_bytes(digester[f"{stem}.parquet"], f"schedule_{stem}").data
+    for other in ("agency.parquet", "routes.parquet"):
+        data, content_type, meta = uploaded[other]
+        assert data == digester[other] and meta is None  # untouched
+        assert content_type == "application/octet-stream"
+    data, content_type, meta = uploaded["metadata.json"]
+    assert data == digester["metadata.json"] and content_type == "application/json"
+    assert json.loads(data)["_feed_digest"] == metadata._feed_digest == fp
+
+    stops = geopandas.read_parquet(io.BytesIO(uploaded["stops.parquet"][0]))
+    assert [None if g is None else (g.x, g.y) for g in stops.geometry] == [
+        (-75.1652, 39.9526),
+        None,  # a generic node with no location
+        (-75.2, 40.1),
+    ]
+    shapes_df = geopandas.read_parquet(io.BytesIO(uploaded["shapes.parquet"][0]))
+    assert list(shapes_df["shape_pt_sequence"]) == ["1", "2", "10"]  # order kept
+    assert all(g.geom_type == "Point" for g in shapes_df.geometry)
+    assert geometry.as_metadata()["schedule_stops"]["geometry_null_absent"] == 1
+    assert geometry.as_metadata()["schedule_shapes"]["geometry_non_null"] == 3
