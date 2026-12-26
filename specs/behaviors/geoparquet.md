@@ -90,7 +90,9 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   statistic would repeat whole polylines in the footer. Positions rarely
   repeat within a row group; on a real `vehicle_positions` day the plain
   encoding was about 20% smaller than the dictionary attempt. Every other
-  column keeps compaction's existing settings.
+  column keeps compaction's existing settings. Not DELTA_BYTE_ARRAY, because
+  plain encoding measured smaller on `vehicle_positions` (16.3% against 19.2%
+  of the file, in `plans/geoparquet.md`).
 
 ### Valid position
 
