@@ -53,8 +53,8 @@ a share of the original file:
 
 - **Buys:** The owner's prototype took a file from 19.4% to 17.6% growth with
   it.
-- **Costs:** Larger than A in every measurement (19.2% against 16.3% for
-  `vehicle_positions`).
+- **Costs:** Larger than A on `vehicle_positions` (19.2% against 16.3%);
+  about equal on `shapes` (213.7% against 213.8%).
 
 ### C: A higher zstd level on the geometry column only
 
@@ -65,9 +65,11 @@ a share of the original file:
 
 ## Choice
 
-A. It is the material, free cut and beats B in every measurement.
+A. It is the material, free cut: clearly smaller than B on
+`vehicle_positions`, the table that dominates the bucket, and about equal on
+`shapes`.
 
-- B lost on size.
+- B lost on size where size matters.
 - C was proposed, not built: its write cost was not measured and compaction
   would pay it daily. It is left to an owner decision.
 
