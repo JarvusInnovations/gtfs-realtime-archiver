@@ -40,7 +40,8 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   Features WKB GeoParquet names, which for 2D geometries is byte-for-byte the
   ISO (SQL/MM) WKB too. A Point is 21 bytes. WKB is chosen over the GeoArrow
   encodings 1.1 also allows because every GeoParquet reader accepts it, and
-  BigQuery reads it as `BYTES` that `ST_GEOGFROMWKB` converts.
+  BigQuery reads it as `BYTES` that `ST_GEOGFROMWKB` converts. Why:
+  [0005](../decisions/0005-geometry-encoded-as-wkb.md).
 - Coordinates are x = longitude, y = latitude, in degrees, as `float64`
   widened from the stored `float32` with no rounding and no reprojection. The
   geometry is therefore exactly the point the scalar columns name, and can
@@ -53,7 +54,8 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   statistic would repeat whole polylines in the footer. Positions rarely
   repeat within a row group; on a real `vehicle_positions` day the plain
   encoding was about 20% smaller than the dictionary attempt. Every other
-  column keeps compaction's existing settings.
+  column keeps compaction's existing settings. Why:
+  [0011](../decisions/0011-geometry-without-dictionary-encoding.md).
 
 ### Valid position
 
@@ -124,7 +126,8 @@ lets a reader skip row groups by area using column statistics. These files are
 written in time order within a feed, so a row group spans the whole service
 area and the statistics would prune almost nothing, at the cost of four more
 columns on the largest table. It is left out. If files are ever ordered
-spatially this is the place to revisit it.
+spatially this is the place to revisit it. Why:
+[0006](../decisions/0006-no-bbox-covering-column.md).
 
 ## New days: compaction
 
@@ -155,7 +158,8 @@ parquet file, add `geometry` computed from its own columns, write the `geo`
 metadata, replace the object. Recompacting from the raw `.pb` snapshots would
 produce the same bytes of geometry at many times the cost, because the
 geometry depends on nothing the parquet file lacks. (It also could not reach
-files older than the 365-day raw retention.)
+files older than the 365-day raw retention.) Why:
+[0007](../decisions/0007-patch-history-from-parquet.md).
 
 The patch (`python -m dagster_pipeline.geoparquet_patch`):
 
@@ -165,7 +169,8 @@ The patch (`python -m dagster_pipeline.geoparquet_patch`):
   `us-central1`, where the parquet bucket lives), with its own service account
   whose only grant is object read/write on the parquet bucket. It is not a
   Dagster job and starts no Dagster runs, so it adds nothing to Dagster's run
-  history. The job's default arguments are a dry run.
+  history. The job's default arguments are a dry run. Why:
+  [0009](../decisions/0009-patch-as-a-sharded-cloud-run-job.md).
 - **Shards** by object: each task takes the objects whose name hashes (first 8
   bytes of SHA-256, modulo the task count) to its index, read from
   `CLOUD_RUN_TASK_INDEX` and `CLOUD_RUN_TASK_COUNT`, or from `--shard i/n` when
@@ -243,12 +248,13 @@ feed is mixed only where tasks finish an older date of it before a newer one,
 or where a newer file failed or was skipped. Consumers should read across dates
 with `union_by_name`. `status` and the daily check report the count of mixed
 feed-tables as information; it is not a pass/fail condition, and it is
-necessarily 0 once every file is stamped.
+necessarily 0 once every file is stamped. Why:
+[0010](../decisions/0010-patch-newest-first-with-object-shards.md).
 
 ## Tracking progress
 
 Progress of the history patch is read from the bucket itself, never from run
-logs.
+logs. Why: [0008](../decisions/0008-object-stamp-is-the-progress-record.md).
 
 - **The stamp.** Every file written as GeoParquet carries the custom object
   metadata `geoparquet: 1.1.0` on its GCS object (the key is `geoparquet`, the

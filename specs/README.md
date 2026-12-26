@@ -18,10 +18,12 @@ specs/
 ├── README.md                          # This file — conventions and index
 ├── principles.md                      # Project-wide decisive principles
 ├── architecture.md                    # Components, data flow, foundational decisions
-└── behaviors/
-    ├── archiving.md                   # Raw capture: scheduling, fetch, retry, storage writes
-    ├── compaction.md                  # Protobuf → parquet: grain, schemas, semantics, failure rules
-    └── published-artifacts.md         # Cross-repo data contracts and their consumers
+├── behaviors/
+│   ├── archiving.md                   # Raw capture: scheduling, fetch, retry, storage writes
+│   ├── compaction.md                  # Protobuf → parquet: grain, schemas, semantics, failure rules
+│   ├── geoparquet.md                  # GeoParquet on spatial tables, and the history patch
+│   └── published-artifacts.md         # Cross-repo data contracts and their consumers
+└── decisions/                         # Decision records (NNNN-slug.md): options weighed, why one won
 ```
 
 ## Conventions
@@ -36,6 +38,12 @@ specs/
   either matches the implementation or is claimed by a committed plan's
   `specs:` frontmatter. Specs still being designed live on a draft planning PR,
   not here.
+- **Decision records hold the reasoning, not the rule.** When real
+  alternatives were weighed, `decisions/NNNN-slug.md` records the options and
+  why the others lost, and the governed spec rule links to it in one line.
+  Records are frozen once accepted; a changed mind is a new record that
+  supersedes the old one. Where a record and a spec disagree, the spec wins.
+  List and check them with `.agents/skills/specops/scripts/specops decisions`.
 - **A spec change ripples to its plans.** After editing a spec, check
   `grep -l '<spec-path>' plans/*.md` and update the plans that implement it.
 - **Published contracts evolve additively** — see
