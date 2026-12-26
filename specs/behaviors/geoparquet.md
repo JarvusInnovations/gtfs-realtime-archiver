@@ -2,7 +2,8 @@
 
 ## Rule
 
-Every published RT parquet file whose table holds a location is a valid
+Every published parquet file whose table holds a location, realtime or
+schedule, is a valid
 **GeoParquet 1.1** file: it carries a `geometry` column and the file-level `geo`
 metadata that names it. A reader that knows GeoParquet (DuckDB, GeoPandas,
 QGIS, GDAL) opens the file as spatial data with no setup. A reader that does
@@ -24,6 +25,39 @@ and stay authoritative.
 
 `trip_updates`, `service_alerts` and `trip_modifications` hold no location.
 They get no `geometry` column and no `geo` metadata, and stay plain Parquet.
+
+### Schedule tables
+
+The schedule area (`schedules/base64url=<feed>/_feed_digest=<digest>/`) holds
+one parquet file per GTFS table per schedule version. Two of those tables hold
+a location, and the same rule applies to them:
+
+| File | Geometry | Built from | Null when |
+| --- | --- | --- | --- |
+| `stops.parquet` | Point | `stop_lon`, `stop_lat` | either is null or absent, or the pair is not a valid position |
+| `shapes.parquet` | Point | `shape_pt_lon`, `shape_pt_lat` | either is null or absent, or the pair is not a valid position |
+
+- **One geometry per row.** A row of GTFS `shapes.txt` is one point of a
+  shape, so its geometry is that point. The table keeps its grain: a line per
+  `shape_id` is a query over these rows ordered by `shape_pt_sequence`, not a
+  different table. This differs from the realtime `shapes` table above, whose
+  rows are whole shapes and carry a LineString.
+- **Coordinates are read as GTFS gives them.** The columns may arrive as text.
+  A value that does not parse as a number is treated as null. A stop with no
+  coordinates (a generic node or boarding area may omit them) gets a null
+  geometry.
+- **Every other schedule table stays plain Parquet.** None holds a location.
+- **`metadata.json` is unchanged.** The `geo` metadata is in each parquet
+  file's footer, as for the realtime tables.
+
+Schedule files are written once per version and never rewritten by compaction.
+New versions are written as GeoParquet by schedule ingest. Existing versions
+are brought up by the history patch, which finds them by file name under
+`schedules/` and treats each as it treats a realtime file: rewrite from itself,
+verify, replace only if the object has not changed, stamp.
+
+Progress and the coverage check count these files too, as `schedule_stops` and
+`schedule_shapes`, beside the three realtime tables.
 
 Code: `src/dagster_pipeline/defs/assets/geoparquet.py` (geometry, metadata,
 stamp, coverage), `compaction.py` (new days), `geoparquet_patch.py` (the
