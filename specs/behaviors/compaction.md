@@ -281,8 +281,9 @@ payload and yield no row (relevant only to DIFFERENTIAL feeds).
   (`JSON_VALUE` returns STRING; casts required.) DuckDB equivalent uses
   `json_transform(…, '[{"start":"UBIGINT","end":"UBIGINT"}]')` with the same
   `EXISTS` shape. `communication_periods_json` and `impact_periods_json` share
-  this encoding, NULL semantics, and recipe. Why the period list is one JSON
-  column: [0001](../decisions/0001-active-periods-as-a-json-column.md).
+  this encoding, NULL semantics, and recipe. Not a nested
+  `list<struct<start, end>>` column, because native `UNNEST` was not worth the
+  reader complexity.
 
 ## Translations
 
