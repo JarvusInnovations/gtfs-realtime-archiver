@@ -47,14 +47,16 @@ Should the two tables agree, and at what cost?
 ## Choice
 
 A. The owner chose a documented historical inconsistency over a permanent
-cross-table asymmetry. The inconsistency has an end (re-materialization
-rewrites old partitions while raw is alive); the asymmetry does not.
+cross-table asymmetry. The inconsistency is bounded to partitions written
+before v0.9.3, and shrinks as those still within raw retention are
+re-materialized; the asymmetry would never shrink.
 
 - B lost because every future reader would have to remember the split.
 
 Consequences:
 
-- Reads that span v0.9.3 need `NULLIF(license_plate, '')`.
+- Reads that span v0.9.3 need `NULLIF(license_plate, '')`. Partitions whose
+  raw had already expired keep `""`.
 
 ## Revisit if
 

@@ -45,7 +45,8 @@ a share of the original file:
 ### A: Plain encoding, no dictionary, zstd 9 (compaction's level)
 
 - **Buys:** The smallest result at the existing level, at no extra cost. The
-  whole real `vehicle_positions` file went from +19.8% to +15.9%.
+  whole real `vehicle_positions` file went from +19.8% to +15.9% growth
+  (whole file, not the 600-row-group sample above; see `plans/geoparquet.md`).
 - **Costs:** Nothing measured.
 
 ### B: DELTA_BYTE_ARRAY
@@ -72,8 +73,9 @@ A. It is the material, free cut and beats B in every measurement.
 
 Consequences:
 
-- `shapes` still grows about 147%, because a polyline is compact text and WKB
-  is not. That table is a few percent of the bucket.
+- A whole real `shapes` file still grows about 147% (the table above covers
+  only the geometry bytes of a sample), because a polyline is compact text
+  and WKB is not. `shapes` is a few percent of the bucket.
 
 ## Revisit if
 
