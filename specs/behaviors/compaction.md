@@ -280,7 +280,9 @@ payload and yield no row (relevant only to DIFFERENTIAL feeds).
   (`JSON_VALUE` returns STRING; casts required.) DuckDB equivalent uses
   `json_transform(…, '[{"start":"UBIGINT","end":"UBIGINT"}]')` with the same
   `EXISTS` shape. `communication_periods_json` and `impact_periods_json` share
-  this encoding, NULL semantics, and recipe.
+  this encoding, NULL semantics, and recipe. Not a nested
+  `list<struct<start, end>>` column, because native `UNNEST` was not worth the
+  reader complexity.
 
 ## Translations
 
@@ -293,7 +295,9 @@ payload and yield no row (relevant only to DIFFERENTIAL feeds).
   transform concerns
   ([principle](../principles.md#archive-verbatim-transform-later)).
 - The stops table's translated fields ship as `*_translations_json` only —
-  full fidelity from day one, no keep-first scalars.
+  full fidelity from day one, no keep-first scalars. Not keep-first
+  scalars as in service_alerts, because the multi-language rule (#98) was
+  still open and full JSON is the superset any rule can be derived from.
 
 ## Complete-capture policy
 
