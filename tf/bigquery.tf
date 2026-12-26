@@ -72,7 +72,6 @@ resource "google_bigquery_table" "vehicle_positions" {
     { name = "incrementality", type = "INT64", mode = "NULLABLE" },
     { name = "is_deleted", type = "BOOL", mode = "NULLABLE" },
     # GeoParquet geometry (WKB), last column; ST_GEOGFROMWKB(geometry) gives a GEOGRAPHY.
-    # Absent in files not yet patched (read as NULL).
     { name = "geometry", type = "BYTES", mode = "NULLABLE" },
   ])
 }
@@ -293,7 +292,6 @@ resource "google_bigquery_table" "shapes" {
     { name = "incrementality", type = "INT64", mode = "NULLABLE" },
     { name = "is_deleted", type = "BOOL", mode = "NULLABLE" },
     # GeoParquet geometry (WKB), last column; ST_GEOGFROMWKB(geometry) gives a GEOGRAPHY.
-    # Absent in files not yet patched (read as NULL).
     { name = "geometry", type = "BYTES", mode = "NULLABLE" },
   ])
 }
@@ -342,7 +340,6 @@ resource "google_bigquery_table" "stops" {
     { name = "incrementality", type = "INT64", mode = "NULLABLE" },
     { name = "is_deleted", type = "BOOL", mode = "NULLABLE" },
     # GeoParquet geometry (WKB), last column; ST_GEOGFROMWKB(geometry) gives a GEOGRAPHY.
-    # Absent in files not yet patched (read as NULL).
     { name = "geometry", type = "BYTES", mode = "NULLABLE" },
   ])
 }
