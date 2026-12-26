@@ -15,6 +15,15 @@ from google.cloud import storage
 from google.protobuf.message import DecodeError, Message
 from google.transit import gtfs_realtime_pb2
 
+from dagster_pipeline.defs.assets.geoparquet import (
+    GEO_METADATA_KEY,
+    GEOMETRY_SPECS,
+    GeometryStats,
+    geo_metadata_json,
+    parquet_writer_kwargs,
+    stamp_metadata,
+    with_geometry,
+)
 from dagster_pipeline.defs.assets.schemas import (
     SERVICE_ALERTS_SCHEMA,
     SHAPES_SCHEMA,
@@ -1282,6 +1291,15 @@ def compact_feed_tables(
     buffers = {spec.table_name: io.BytesIO() for spec in tables}
     writers: dict[str, pq.ParquetWriter | None] = {spec.table_name: None for spec in tables}
     records_counts = {spec.table_name: 0 for spec in tables}
+    # GeoParquet tables (specs/behaviors/geoparquet.md): geometry is built
+    # per batch from the batch's own columns; the extent accumulates across
+    # batches and lands in the `geo` key when the file is closed.
+    geometry_specs = {
+        spec.table_name: GEOMETRY_SPECS[spec.table_name]
+        for spec in tables
+        if spec.table_name in GEOMETRY_SPECS
+    }
+    geometry_stats = {name: GeometryStats() for name in geometry_specs}
     files_failed = 0
     loop_completed = False
 
@@ -1325,13 +1343,17 @@ def compact_feed_tables(
                     continue
                 try:
                     batch = pa.Table.from_pylist(records, schema=spec.schema)
+                    batch_geometry_stats = None
+                    if spec.table_name in geometry_specs:
+                        batch, batch_geometry_stats = with_geometry(
+                            batch, geometry_specs[spec.table_name]
+                        )
                     writer = writers[spec.table_name]
                     if writer is None:
                         writer = pq.ParquetWriter(
                             buffers[spec.table_name],
                             spec.schema,
-                            compression="zstd",
-                            compression_level=9,
+                            **parquet_writer_kwargs(spec.schema),
                         )
                         writers[spec.table_name] = writer
                     writer.write_table(batch)
@@ -1345,6 +1367,25 @@ def compact_feed_tables(
                         f"Parquet conversion/write failed for {pb_file} ({spec.table_name}): {e}"
                     ) from e
                 records_counts[spec.table_name] += len(records)
+                if batch_geometry_stats is not None:
+                    geometry_stats[spec.table_name].merge(batch_geometry_stats)
+        # The `geo` key must be added before close; the bbox is only known
+        # once every batch is written.
+        for table_name, geometry_spec in geometry_specs.items():
+            geo_writer = writers[table_name]
+            if geo_writer is not None:
+                try:
+                    geo_writer.add_key_value_metadata(
+                        {
+                            GEO_METADATA_KEY.decode(): geo_metadata_json(
+                                geometry_spec, geometry_stats[table_name]
+                            )
+                        }
+                    )
+                except Exception as e:
+                    raise dg.Failure(
+                        f"Writing GeoParquet metadata failed ({table_name}): {e}"
+                    ) from e
         loop_completed = True
     finally:
         # An exception raised in a finally REPLACES the in-flight one — a
@@ -1405,6 +1446,8 @@ def compact_feed_tables(
             "feed": feed_key,
             "feed_url": feed_url,
         }
+        if spec.table_name in geometry_stats:
+            metadata.update(geometry_stats[spec.table_name].as_metadata())
         if writers[spec.table_name] is None:
             context.log.info(f"No {spec.table_name} records extracted for feed {feed_key}")
         else:
@@ -1412,6 +1455,11 @@ def compact_feed_tables(
             buffer = buffers[spec.table_name]
             buffer.seek(0)
             output_blob = parquet_bucket.blob(output_path)
+            if spec.table_name in geometry_specs:
+                # The GeoParquet stamp rides the same upload as the content,
+                # so object metadata and file can never disagree
+                # (specs/behaviors/geoparquet.md § Tracking progress).
+                output_blob.metadata = stamp_metadata()
             output_blob.upload_from_file(buffer, content_type="application/octet-stream")
             context.log.info(
                 f"Wrote {records_counts[spec.table_name]} records "

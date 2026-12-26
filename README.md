@@ -80,6 +80,24 @@ gs://parquet.gtfsrt.io/
 
 The `base64url` partition uniquely identifies each feed by its URL. Parquet files are compacted daily for efficient analytics queries.
 
+**GeoParquet**: `vehicle_positions`, `stops` and `shapes` files are
+[GeoParquet 1.1](https://geoparquet.org). Their last column, `geometry`, is a
+WKB Point (from longitude/latitude) or LineString (from `encoded_polyline`),
+NULL when the coordinates are missing or out of range; the scalar columns are
+unchanged. DuckDB 1.5+ reads it as `GEOMETRY` with no setup:
+
+```sql
+LOAD spatial;  -- only for the ST_ functions
+SELECT vehicle_id, ST_X(geometry) AS lon, ST_Y(geometry) AS lat
+FROM read_parquet('http://parquet.gtfsrt.io/vehicle_positions/date=2026-12-23/base64url=<feed>/data.parquet');
+```
+
+GeoPandas (`geopandas.read_parquet`) and QGIS/GDAL open the files as spatial
+data too. In BigQuery the column is `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a
+`GEOGRAPHY`. Files written before this change gain the column when the one-off
+patch job rewrites them; until then, read across days with `union_by_name`.
+See [specs/behaviors/geoparquet.md](specs/behaviors/geoparquet.md).
+
 ## Developer Quickstart
 
 ### Prerequisites
@@ -336,6 +354,42 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 ```
 
 Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered.
+
+### GeoParquet history patch
+
+A one-off patch rewrites existing `vehicle_positions`, `stops` and `shapes`
+files as GeoParquet from their own columns, verifies every original column is
+unchanged, and replaces each object only if it has not changed since it was
+read. It runs as one Cloud Run job, `geoparquet-patch` (`tf/geoparquet_patch.tf`),
+with many tasks; each task takes a stable hash shard of the objects, so tasks
+never collide and any task can be rerun, and works its objects newest date
+first, so the oldest files change last. It is not a Dagster job. Release and
+deploy the compaction change first, then run the patch. While it runs, a plain
+glob read without `union_by_name` can fail on a feed whose older date is
+patched before a newer one; read across dates with `union_by_name`. Commands are
+`status`, `dry-run` (the job's default) and `patch`:
+
+```bash
+# Canary: one feed, one week, one task
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
+  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
+
+# Full run: 32 tasks, each taking 1/32 of the objects
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
+
+# By hand, one shard (CLOUD_RUN_TASK_INDEX/COUNT are read when --shard is absent)
+uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/32
+```
+
+Progress lives in the bucket: every GeoParquet object carries the custom
+metadata `geoparquet: 1.1.0`. Check it any time, read-only:
+
+```bash
+uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous [--json]
+```
+
+The `geoparquet_complete` asset check on `bucket_inventory` stays red until
+every spatial file is stamped.
 
 ### Environment
 

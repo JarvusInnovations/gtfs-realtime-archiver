@@ -98,6 +98,7 @@ gtfs-realtime-archiver/
 │   │   └── health.py       # Health/metrics HTTP server
 │   └── dagster_pipeline/   # Data processing pipeline
 │       ├── definitions.py  # Dagster definitions entry point
+│       ├── geoparquet_patch.py # One-off GeoParquet history patch CLI (status/dry-run/patch); runs as a Cloud Run job
 │       └── defs/           # Pipeline definitions
 ├── tests/                  # pytest test suite
 │   ├── conftest.py         # Shared fixtures
@@ -113,6 +114,7 @@ gtfs-realtime-archiver/
 │   ├── dagster_iam.tf      # Project-specific IAM grants for Dagster service accounts
 │   ├── artifact_registry.tf # Remote repository proxying GHCR images for Cloud Run
 │   ├── bigquery.tf         # BigQuery datasets and external tables over parquet
+│   ├── geoparquet_patch.tf # One-off GeoParquet patch Cloud Run job + its SA (no schedule)
 │   ├── dns.tf              # DNS records for gtfsrt.io services
 │   ├── tags.tf             # Secret tag key/value for feed API key access
 │   ├── wif.tf              # Workload Identity Federation for GitHub Actions
@@ -293,6 +295,8 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 # Launch all assets for a partition
 uv run dg launch --partition "2026-01-01|gtfs.example.com/feed"
 ```
+
+**GeoParquet history patch**: not a Dagster job. `python -m dagster_pipeline.geoparquet_patch {status,dry-run,patch}` runs as the `geoparquet-patch` Cloud Run job (`tf/geoparquet_patch.tf`), sharded by a stable object-name hash over `CLOUD_RUN_TASK_INDEX/COUNT` (or `--shard i/n`), each task working newest date first. Deploy compaction before running it. Progress is the `geoparquet` object stamp: `uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous`, or the `geoparquet_complete` check on `bucket_inventory`. Never run `patch` against the real bucket without the owner's go (specs/behaviors/geoparquet.md).
 
 Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered. To find and backfill partitions compaction missed, see "Backfilling a missing partition" in the `dagster-api` skill.
 
