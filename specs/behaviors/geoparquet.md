@@ -245,8 +245,7 @@ feed is mixed only where tasks finish an older date of it before a newer one,
 or where a newer file failed or was skipped. Consumers should read across dates
 with `union_by_name`. `status` and the daily check report the count of mixed
 feed-tables as information; it is not a pass/fail condition, and it is
-necessarily 0 once every file is stamped. Why:
-[0001](../decisions/0001-patch-newest-first-with-object-shards.md).
+necessarily 0 once every file is stamped.
 
 ## Tracking progress
 

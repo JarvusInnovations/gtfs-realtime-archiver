@@ -58,8 +58,6 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 
 ## Approach
 
-Decisions (recorded after the merge): [0001 newest first, object shards](../specs/decisions/0001-patch-newest-first-with-object-shards.md).
-
 - `defs/assets/geoparquet.py` holds everything both writers share: point and
   LineString WKB, the polyline decoder, the valid-position rule, per-table
   `GeometryStats` (absent vs invalid nulls, running bbox), the `geo` JSON,
