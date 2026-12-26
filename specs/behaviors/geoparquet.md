@@ -40,8 +40,7 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   Features WKB GeoParquet names, which for 2D geometries is byte-for-byte the
   ISO (SQL/MM) WKB too. A Point is 21 bytes. WKB is chosen over the GeoArrow
   encodings 1.1 also allows because every GeoParquet reader accepts it, and
-  BigQuery reads it as `BYTES` that `ST_GEOGFROMWKB` converts. Why:
-  [0005](../decisions/0005-geometry-encoded-as-wkb.md).
+  BigQuery reads it as `BYTES` that `ST_GEOGFROMWKB` converts.
 - Coordinates are x = longitude, y = latitude, in degrees, as `float64`
   widened from the stored `float32` with no rounding and no reprojection. The
   geometry is therefore exactly the point the scalar columns name, and can
@@ -54,8 +53,9 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   statistic would repeat whole polylines in the footer. Positions rarely
   repeat within a row group; on a real `vehicle_positions` day the plain
   encoding was about 20% smaller than the dictionary attempt. Every other
-  column keeps compaction's existing settings. Why:
-  [0011](../decisions/0011-geometry-without-dictionary-encoding.md).
+  column keeps compaction's existing settings. Not DELTA_BYTE_ARRAY, because
+  plain encoding measured smaller on `vehicle_positions` (16.3% against 19.2%
+  of the file, in `plans/geoparquet.md`).
 
 ### Valid position
 
@@ -126,8 +126,7 @@ lets a reader skip row groups by area using column statistics. These files are
 written in time order within a feed, so a row group spans the whole service
 area and the statistics would prune almost nothing, at the cost of four more
 columns on the largest table. It is left out. If files are ever ordered
-spatially this is the place to revisit it. Why:
-[0006](../decisions/0006-no-bbox-covering-column.md).
+spatially this is the place to revisit it.
 
 ## New days: compaction
 
@@ -158,8 +157,7 @@ parquet file, add `geometry` computed from its own columns, write the `geo`
 metadata, replace the object. Recompacting from the raw `.pb` snapshots would
 produce the same bytes of geometry at many times the cost, because the
 geometry depends on nothing the parquet file lacks. (It also could not reach
-files older than the 365-day raw retention.) Why:
-[0007](../decisions/0007-patch-history-from-parquet.md).
+files older than the 365-day raw retention.)
 
 The patch (`python -m dagster_pipeline.geoparquet_patch`):
 
@@ -169,8 +167,7 @@ The patch (`python -m dagster_pipeline.geoparquet_patch`):
   `us-central1`, where the parquet bucket lives), with its own service account
   whose only grant is object read/write on the parquet bucket. It is not a
   Dagster job and starts no Dagster runs, so it adds nothing to Dagster's run
-  history. The job's default arguments are a dry run. Why:
-  [0009](../decisions/0009-patch-as-a-sharded-cloud-run-job.md).
+  history. The job's default arguments are a dry run.
 - **Shards** by object: each task takes the objects whose name hashes (first 8
   bytes of SHA-256, modulo the task count) to its index, read from
   `CLOUD_RUN_TASK_INDEX` and `CLOUD_RUN_TASK_COUNT`, or from `--shard i/n` when

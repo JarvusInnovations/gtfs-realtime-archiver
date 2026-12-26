@@ -221,8 +221,7 @@ onward; vehicle_positions partitions materialized earlier contain `""` for
 present-descriptor/unset-plate rows (accepted on PR #94 over a permanent
 cross-table asymmetry). Boundary-spanning reads normalize with
 `NULLIF(license_plate, '')`; re-materialization rewrites old partitions under
-the new convention while raw is alive. Why:
-[0002](../decisions/0002-license-plate-null-in-both-tables.md).
+the new convention while raw is alive.
 
 **`feed_timestamp`** moved to per-field presence at v0.9.3 in the other
 direction: an explicitly-published `header.timestamp = 0` records `0` where it
@@ -296,8 +295,9 @@ payload and yield no row (relevant only to DIFFERENTIAL feeds).
   transform concerns
   ([principle](../principles.md#archive-verbatim-transform-later)).
 - The stops table's translated fields ship as `*_translations_json` only —
-  full fidelity from day one, no keep-first scalars. Why:
-  [0004](../decisions/0004-stop-translations-full-fidelity-json.md).
+  full fidelity from day one, no keep-first scalars. Not keep-first
+  scalars as in service_alerts, because the multi-language rule (#98) was
+  still open and full JSON is the superset any rule can be derived from.
 
 ## Complete-capture policy
 
