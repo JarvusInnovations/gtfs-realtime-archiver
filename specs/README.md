@@ -23,7 +23,7 @@ specs/
 │   ├── compaction.md                  # Protobuf → parquet: grain, schemas, semantics, failure rules
 │   ├── geoparquet.md                  # GeoParquet on spatial tables, and the history patch
 │   └── published-artifacts.md         # Cross-repo data contracts and their consumers
-└── decisions/                         # Decision records (NNNN-slug.md): options weighed, why one won
+└── decisions/                         # Decision records when warranted (NNNN-slug.md; none yet)
 ```
 
 ## Conventions
@@ -38,9 +38,12 @@ specs/
   either matches the implementation or is claimed by a committed plan's
   `specs:` frontmatter. Specs still being designed live on a draft planning PR,
   not here.
-- **Decision records hold the reasoning, not the rule.** When real
-  alternatives were weighed, `decisions/NNNN-slug.md` records the options and
-  why the others lost, and the governed spec rule links to it in one line.
+- **Decision records hold the reasoning, not the rule.** When a real debate
+  over options would otherwise be lost, a record goes in
+  `decisions/NNNN-slug.md` (created with the first one; there are none yet)
+  with the options and why the others lost, and the governed spec rule links
+  to it in one line. A small case is one line beside the rule instead: "Not X,
+  because Y."
   Records are frozen once accepted; a changed mind is a new record that
   supersedes the old one. Where a record and a spec disagree, the spec wins.
   List and check them with `.agents/skills/specops/scripts/specops decisions`.

@@ -32,7 +32,8 @@ background and rationale only — it is not normative.
   - Contract surfaces (`specs/behaviors/published-artifacts.md`) evolve
     additively only; check known consumers before any breaking change
 
-- **specs/decisions/**: Decision records (options weighed, why one won)
+- **specs/decisions/**: Decision records, when one is warranted (none yet;
+  the directory is created with the first record)
   - Written while the options are being weighed, frozen once accepted
   - A changed mind is a new record that supersedes the old one
 
@@ -47,7 +48,7 @@ background and rationale only — it is not normative.
 
 This project uses spec-driven development. `specs/` is the source of truth for what
 *should be true*; `plans/` is the work-in-flight DAG that bridges specs to merged code;
-`specs/decisions/` holds the decision records, the options weighed behind a rule.
+`specs/decisions/` is where a decision record goes when one is warranted (none yet).
 The **specops** skill (vendored at `.agents/skills/specops/`) carries the full
 methodology — invoke it (the skill triggers on "spec", "plan", starting a feature,
 etc.) before writing specs, planning, or building.
@@ -94,7 +95,7 @@ gtfs-realtime-archiver/
 │   └── skills/             # dagster-api (live pipeline access), release, specops
 ├── .dagster_home/          # Dagster configuration
 ├── specs/                  # Normative specs (SpecOps): architecture, behaviors, principles
-│   └── decisions/          # Decision records: options weighed behind a rule (NNNN-slug.md)
+│   └── decisions/          # Decision records when warranted (NNNN-slug.md; none yet)
 ├── plans/                  # SpecOps plan protocol: work-in-flight tracking (see plans/README.md)
 ├── dashboards/             # Temporary local analysis dashboards (not deployed, outside CI lint/type paths)
 │   └── proto-parquet-reconciliation/  # Evidence dashboard: raw .pb counts vs parquet rows
