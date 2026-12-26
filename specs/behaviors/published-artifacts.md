@@ -53,15 +53,11 @@ gs://parquet.gtfsrt.io/{feed_type}/date={YYYY-MM-DD}/base64url={encoded}/data.pa
   coordinate columns or polyline) and a `geo` key in the Parquet file
   metadata. Each such object also carries the custom object metadata
   `geoparquet: 1.1.0` (HTTP header `x-goog-meta-geoparquet`), set in the same
-  upload as the content; it marks files written as GeoParquet and is how patch
-  progress is counted. Files written before the change gain the column, the key
-  and the stamp when the one-off patch job rewrites them from themselves; until
-  then a mix of files with and without `geometry` is normal, read with
-  `union_by_name`. Plain glob reads (no `union_by_name`) take the oldest
-  file's schema and can fail on a feed while the patch has stamped an older
-  date before a newer one; that is accepted for the duration of the patch run
-  ([geoparquet.md § Mixed state during the patch](geoparquet.md#mixed-state-during-the-patch)),
-  and consumers should read with `union_by_name`. Consumer search (in-repo surfaces, 2026-12-25): `site/`
+  upload as the content; it marks files written as GeoParquet and is what the
+  daily coverage check counts. Every such file in the bucket has the column,
+  the key and the stamp: files written before the change were converted once
+  by a backfill that has since been removed
+  ([geoparquet.md § History](geoparquet.md#history)). Consumer search (in-repo surfaces, 2026-12-25): `site/`
   examples are `SELECT *` / `read_parquet` and read the new column unchanged;
   `bucket_inventory` reads only row counts from footers; the BigQuery external
   tables declare `geometry` as `BYTES` in the same change.
@@ -136,10 +132,11 @@ gs://parquet.gtfsrt.io/schedules/base64url={encoded}/_feed_digest={fingerprint}/
 ```
 
 - One immutable version directory per distinct feed fingerprint; ingestion is
-  idempotent (an existing fingerprint is never rewritten). The one exception is
-  additive: the one-off GeoParquet patch rewrites existing `stops.parquet` and
-  `shapes.parquet` files from themselves, adding the column and leaving every
-  other column, the version's other files and `metadata.json` as they were.
+  idempotent (an existing fingerprint is never rewritten). The one exception
+  was additive and is finished: a one-off backfill rewrote the existing
+  `stops.parquet` and `shapes.parquet` files from themselves as GeoParquet,
+  leaving every other column, the version's other files and `metadata.json` as
+  they were ([geoparquet.md § History](geoparquet.md#history)).
 - **GeoParquet** (additive, see
   [geoparquet.md § Schedule tables](geoparquet.md#schedule-tables)):
   `stops.parquet` and `shapes.parquet` are GeoParquet 1.1, with a last

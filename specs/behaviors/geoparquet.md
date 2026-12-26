@@ -51,20 +51,17 @@ a location, and the same rule applies to them:
   file's footer, as for the realtime tables.
 
 Schedule files are written once per version and never rewritten by compaction.
-New versions are written as GeoParquet by schedule ingest. Existing versions
-are brought up by the history patch, which finds them by file name under
-`schedules/` and treats each as it treats a realtime file: rewrite from itself,
-verify, replace only if the object has not changed, stamp.
+Schedule ingest writes every new version's `stops.parquet` and
+`shapes.parquet` as GeoParquet (§ New schedule versions).
 
-Progress and the coverage check count these files too, as `schedule_stops` and
-`schedule_shapes`, beside the three realtime tables.
+The status report and the coverage check count these files too, as
+`schedule_stops` and `schedule_shapes`, beside the three realtime tables.
 
 Code: `src/dagster_pipeline/defs/assets/geoparquet.py` (geometry, metadata,
-stamp, coverage, and the object names of every spatial table), `compaction.py`
-(new days), `schedule.py` (new schedule versions), `geoparquet_patch.py` (the
-history patch and its status report, a CLI), `tf/geoparquet_patch.tf` (the
-Cloud Run job that runs it), and the coverage check on `bucket_inventory`
-(`inventory.py`).
+the rewrite from itself, stamp, coverage, and the object names of every
+spatial table), `compaction.py` (new days), `schedule.py` (new schedule
+versions), `geoparquet_status.py` (the read-only status report, a CLI), and
+the coverage check on `bucket_inventory` (`inventory.py`).
 
 ## The geometry column
 
@@ -83,8 +80,8 @@ Cloud Run job that runs it), and the coverage check on `bucket_inventory`
   therefore exactly the point the scalar columns name, and can always be
   recomputed from them.
 - **A geometry is derived only from other columns of the same row.** Nothing
-  is read from the raw protobuf for it. That is what lets history be patched
-  from the parquet files themselves (§ Bringing history up).
+  is read from the raw protobuf for it. That is what lets a file be rewritten
+  as GeoParquet from itself (§ Rewriting a file from itself).
 - Written without column statistics and without dictionary encoding. Min/max
   over WKB bytes cannot prune anything, and for LineStrings each row group's
   statistic would repeat whole polylines in the footer. Positions rarely
@@ -170,17 +167,11 @@ columns and writes the `geo` metadata when it closes the file (the `bbox` is
 accumulated across batches). Validity and the extent are computed with Arrow
 compute kernels; each WKB value is one `struct.pack` call. No new runtime
 dependency is needed: the point encoder and the polyline decoder live in the
-repo. The upload carries the object stamp (§ Tracking progress).
+repo. The upload carries the object stamp (§ The stamp).
 
-After the release, compaction always writes GeoParquet with the stamp,
-including when it re-materializes an old date. Its daily runs write the newest
-dates, which is the safe direction for plain glob readers (§ Mixed state
-during the patch).
-
-**Recommended sequence:** release and deploy the compaction change first, then
-run the patch. New days then arrive as GeoParquet while the patch works
-backwards from the newest dates, so a feed's oldest file is normally the last
-to gain `geometry`.
+Compaction always writes GeoParquet with the stamp, for every date it
+materializes, old or new. It never reads or checks the files already in the
+bucket to decide how to write.
 
 The column registry (`schemas.py`) declares `geometry` on the three realtime
 tables, and the field-coverage manifest marks it as derived, not as a protobuf
@@ -192,149 +183,64 @@ gtfs-digester writes for each GTFS file.
 Schedule ingest explodes a new version with gtfs-digester into a local
 directory, then uploads each file, `metadata.json` (the version's commit
 marker) last, as gtfs-digester orders its own writes. Before upload,
-`stops.parquet` and `shapes.parquet` go through the same rewrite the history
-patch uses (§ Bringing history up), verification included, and their uploads
-carry the stamp. A newly ingested file and a patched copy of the
-gtfs-digester file are therefore the same bytes. Every other file, and
-`metadata.json`, is uploaded as gtfs-digester wrote it. The ingest's
-materialization metadata carries the geometry counts per table (§ Reporting).
+`stops.parquet` and `shapes.parquet` are rewritten from themselves
+(§ Rewriting a file from itself), verification included, and their uploads
+carry the stamp. Every other file, and `metadata.json`, is uploaded as
+gtfs-digester wrote it. The ingest's materialization metadata carries the
+geometry counts per table (§ Reporting).
 
-## Bringing history up: patch, do not recompact
+## Rewriting a file from itself
 
-Existing files are brought up by rewriting each one **from itself**: read the
-parquet file, add `geometry` computed from its own columns, write the `geo`
-metadata, replace the object. Recompacting from the raw `.pb` snapshots would
-produce the same bytes of geometry at many times the cost, because the
-geometry depends on nothing the parquet file lacks. (It also could not reach
-files older than the 365-day raw retention.)
+A gtfs-digester schedule file becomes GeoParquet by being rewritten **from
+itself**: read the parquet file, add `geometry` computed from its own columns,
+write the `geo` metadata. The rewrite (`rewrite_as_geoparquet` in
+`geoparquet.py`):
 
-The patch (`python -m dagster_pipeline.geoparquet_patch`):
-
-- Has three commands: `dry-run` only counts what it would do; `patch` does
-  it; `status` reports coverage and touches nothing (§ Tracking progress).
-  The two read-only commands take `--anonymous` (the bucket is public).
-- Runs as **one Cloud Run job with many tasks** (`geoparquet-patch` in
-  `us-central1`, where the parquet bucket lives), with its own service account
-  whose only grant is object read/write on the parquet bucket. It is not a
-  Dagster job and starts no Dagster runs, so it adds nothing to Dagster's run
-  history. The job's default arguments are a dry run.
-- **Shards** by object: each task takes the objects whose name hashes (first 8
-  bytes of SHA-256, modulo the task count) to its index, read from
-  `CLOUD_RUN_TASK_INDEX` and `CLOUD_RUN_TASK_COUNT`, or from `--shard i/n` when
-  run by hand. The hash is stable across processes, so any number of tasks can
-  run in parallel without colliding, and any task can be rerun alone.
-- Takes **one listing per table at the start** (no re-listing per file) and
-  works its own objects **newest date first** across all tables and feeds, so
-  all tasks sweep from the newest dates toward the oldest roughly together and
-  the oldest files change last. Schedule files, which have no date, come after
-  the dated files, in descending name order, so within a feed the version a
-  glob lists first (the smallest digest) changes last.
-- Works over five tables (`--table`, repeatable; default all five):
-  `vehicle_positions`, `stops` and `shapes` at
-  `gs://{parquet bucket}/{feed_type}/date=*/base64url=*/data.parquet`, and
-  `schedule_stops` and `schedule_shapes`, the `stops.parquet` and
-  `shapes.parquet` files at
-  `gs://{parquet bucket}/schedules/base64url=*/_feed_digest=*/`, found by file
-  name under `schedules/`. Optional filters: one feed (`--feed-url`, the
-  schedule URL for a schedule table) and an inclusive date range
-  (`--start-date`, `--end-date`, either optional). Schedule files have no date,
-  so a date bound leaves them out. A canary is any feed, any week, one task;
-  for the schedule tables, one feed's versions.
-- The schedule files are sharded by the same name hash as the rest, so the
-  same tasks cover them with no change to the job.
-- A file that fails verification or is skipped as changed underneath is
-  reported and counted, and the task **carries on**. The task exits non-zero at
-  the end when any file failed.
-- **Skips** a file whose object carries the stamp, from the listing alone, so it
-  is restartable and safe to run over days compaction has already written the
-  new way. An unstamped file is checked by reading only its footer (two ranged
-  reads); one that already has a `geo` key and a `geometry` column is stamped
-  in place without being rewritten.
-- Pins its reads to the generation it listed, so a file re-materialized while
-  it is being read is never read half old, half new.
 - Streams row groups, keeps row-group boundaries and row order, writes with
-  compaction's settings (zstd level 9; the level is a writer setting the file
-  does not record, so "the file's own level" cannot be recovered), and appends
-  `geometry` as the last column.
-- **Verifies before replacing:** the new file has the same row count and the
+  compaction's settings (zstd level 9), and appends `geometry` as the last
+  column.
+- Carries every key of the file's key-value metadata except `ARROW:schema`,
+  which the writer regenerates to describe the new column.
+- **Verifies before it returns:** the new file has the same row count and the
   same row groups, the same schema (field metadata included) plus exactly one
   last `geometry` column, the same key-value metadata apart from `geo` and
   `ARROW:schema`, and every pre-existing column compares equal to the original,
   value for value, nulls included, with floats compared bit for bit (so `NaN`
-  matches itself). A file that fails verification is left untouched and
-  reported.
-- **Replaces conditionally:** the upload carries an `ifGenerationMatch`
-  precondition on the generation it read, so a file re-materialized meanwhile
-  by compaction is never overwritten by a stale patch; that file is skipped,
-  since compaction wrote it the new way. The metadata-only stamp of an already
-  valid file carries the same precondition.
-- Keeps the object's storage class, content type, cache control and custom
-  metadata. A rewrite is a new object generation, so the bucket's age-based
-  lifecycle clock restarts for it; keeping the class means a Coldline file stays
-  Coldline rather than coming back as Standard. Replacing a Nearline or
-  Coldline object before its minimum storage duration (30 or 90 days in that
-  class) bills the remainder as an early deletion, and reading it bills
-  retrieval.
-- Never creates a file where none exists (a day and feed with zero records has
-  no file) and never deletes one.
+  matches itself). A file that fails verification is an error: schedule ingest
+  fails before it uploads that file or the version's `metadata.json`, so the
+  version is never committed.
 
-It is run by an operator, not on a schedule, from the Cloud Run job so the
-bytes never leave Google Cloud. Replaced generations are not lost at once: the
-parquet bucket has a 7-day soft-delete policy, so the pre-patch object can be
-restored for a week (and is billed for that week). Each task prints a JSON
-summary that counts files
-seen, patched, stamped in place, would-patch and would-stamp (dry run),
-skipped as already done, skipped as changed underneath, and failed
-(verification or an unreadable footer), with the failures named. The run log is
-for diagnosis; the stamp is the record of progress.
+## History
 
-## Mixed state during the patch
+Files written before GeoParquet was introduced were converted once, in place,
+by a one-off backfill that rewrote each from itself with the verification
+above and stamped it. It finished with every file of the five spatial tables
+stamped and none remaining, and the backfill command and the Cloud Run job
+that ran it were then removed. Every spatial file in the bucket is GeoParquet,
+and every file of a feed-table has `geometry`. No backfill runs, and nothing
+in the pipeline treats a file without `geometry` as an expected state: the
+coverage check (§ The stamp) reports one as a failure.
 
-A plain glob read without `union_by_name` (DuckDB:
-`read_parquet('…/vehicle_positions/date=*/base64url=<feed>/data.parquet', hive_partitioning=true)`)
-takes its schema from the first file of the glob, the oldest date. If that file
-lacks `geometry` and later files have it, the extra column is ignored and the
-read works. If that file **has** `geometry` and any later file lacks it, the
-read fails ("schema mismatch in glob"; verified with DuckDB 2.0.1).
+## The stamp
 
-A feed-table (one table, one feed) is **mixed** when an older date is stamped
-while a newer date is not. A schedule table has versions, not dates: a glob
-over one feed's versions
-(`schedules/base64url=<feed>/_feed_digest=*/stops.parquet`) lists them by
-digest, so a schedule feed-table is mixed when a version with a smaller digest
-is stamped while one with a larger digest is not. **Plain-glob readers without `union_by_name` can
-fail on a feed while it is mixed. This is accepted for the duration of the
-patch run**, in exchange for a patch that runs fully parallel. The recommended
-sequence (compaction first, then a newest-first patch) keeps it unlikely: a
-feed is mixed only where tasks finish an older date of it before a newer one,
-or where a newer file failed or was skipped. Consumers should read across dates
-with `union_by_name`. `status` and the daily check report the count of mixed
-feed-tables as information; it is not a pass/fail condition, and it is
-necessarily 0 once every file is stamped.
-
-## Tracking progress
-
-Progress of the history patch is read from the bucket itself, never from run
+Whether a file is GeoParquet is read from the bucket itself, never from run
 logs.
 
 - **The stamp.** Every file written as GeoParquet carries the custom object
   metadata `geoparquet: 1.1.0` on its GCS object (the key is `geoparquet`, the
   value the GeoParquet version the file conforms to; it reads back as the
-  `x-goog-meta-geoparquet` header). Compaction sets it when it writes a new day,
-  schedule ingest when it writes a new version's `stops.parquet` and
-  `shapes.parquet`, and the patch job when it replaces a file. In both cases it is set **in the
-  same upload as the content**, so content and stamp cannot disagree. A file
-  found already valid but unstamped is stamped by a metadata-only patch under
-  the generation precondition, without a rewrite.
-- **Status.** `status` does one bucket listing per table (listings carry
-  object metadata) and reports, per table (the three realtime tables,
+  `x-goog-meta-geoparquet` header). Compaction sets it when it writes a day,
+  and schedule ingest when it writes a new version's `stops.parquet` and
+  `shapes.parquet`. In both cases it is set **in the same upload as the
+  content**, so content and stamp cannot disagree.
+- **Status.** A read-only command does one bucket listing per table (listings
+  carry object metadata) and reports, per table (the three realtime tables,
   `schedule_stops` and `schedule_shapes`): total files, stamped, remaining,
   the oldest and newest unstamped dates (none for the schedule tables, which
-  have no date), the number of feed-tables, and, as information, the number
-  of **mixed** feed-tables (§ Mixed state during the patch). Output is a table or, with `--json`, JSON. It is read-only and needs
-  no Dagster:
-  `uv run python -m dagster_pipeline.geoparquet_patch status --bucket <parquet bucket> [--json] [--anonymous]`
-  (`--anonymous` works because the bucket is public).
+  have no date), and the number of feed-tables (one table, one feed). Output
+  is a table or, with `--json`, JSON. It needs no Dagster and, with
+  `--anonymous`, no credentials (the bucket is public):
+  `uv run python -m dagster_pipeline.geoparquet_status --bucket <parquet bucket> [--json] [--anonymous]`
 - **Daily coverage.** `bucket_inventory` already lists the whole parquet
   bucket once a day. It counts the stamp from that same listing and records
   per-table coverage, the two schedule tables included, as materialization
@@ -345,18 +251,17 @@ logs.
   per-feed version lists whose entries come from `metadata.json`; coverage is
   per table, not per version, and has no place there either.
 - **Red/green.** The `geoparquet_complete` asset check on `bucket_inventory`
-  fails at ERROR severity while any `vehicle_positions`, `stops` or `shapes`
+  fails at ERROR severity when any `vehicle_positions`, `stops` or `shapes`
   file, or any schedule `stops.parquet` or `shapes.parquet`, lacks the stamp,
   with the unstamped count, the oldest unstamped date (empty when only
-  schedule files remain) and the per-table coverage in its metadata. Pass/fail is only "every file
-  stamped"; the mixed feed-table count and list are in its metadata as
-  information. It goes green when the patch is
-  complete, and turns red again if anything ever writes an unstamped file.
+  schedule files are unstamped) and the per-table coverage in its metadata.
+  Pass/fail is only "every file stamped". It is green today; red means
+  something wrote a spatial file without the stamp, a regression in a writer.
 
 ## Reporting
 
 Compaction's partition metadata, schedule ingest's materialization metadata
-(`geometry`, keyed by table) and the patch job's summary all carry, per
+(`geometry`, keyed by table) both carry, per
 table: rows (`geometry_rows`), rows with a geometry (`geometry_non_null`),
 rows with a null geometry (`geometry_null`), and of those how many were null
 because the source was absent (`geometry_null_absent`) versus present but
@@ -378,23 +283,16 @@ for a feed is a data-quality signal about that feed.
   declare their schema explicitly, so `BYTES` is what they ask for. Not yet
   confirmed against a live external table (the change is not applied).
 - **transit-lake dbt** and other schema-tolerant readers: unaffected until they
-  choose to select the column. Between the release and the end of the patch
-  run, some files have the column and some do not; readers combine them the
-  way [published-artifacts.md § Change process](published-artifacts.md)
-  already describes for any additive column (`union_by_name` in DuckDB was
-  checked on a mix of patched and unpatched files).
-- **Plain glob readers** (no `union_by_name`) do not see the column for a feed
-  until its oldest file has it, and can fail on a feed while it is mixed during
-  the patch run (§ Mixed state during the patch). That is accepted; consumers
-  should read with `union_by_name`. The known consumer that reads this way is
-  being changed to.
+  choose to select the column.
+- **Plain glob readers** (no `union_by_name`) see `geometry` on every feed,
+  since every spatial file has it (§ History). Reading across dates with
+  `union_by_name` stays the advice for any future additive column
+  ([published-artifacts.md § Change process](published-artifacts.md)).
 - **gtfsrt.io** (`site/`): its examples are `SELECT *` in DuckDB and
   `read_parquet` in Polars; both read the new column without change.
 - **Schedule readers** read a version's `stops.parquet` or `shapes.parquet`
   as before; the scalar columns are unchanged and `geometry` is one more
-  column. Reads across a feed's versions combine patched and unpatched files
-  the same way as the realtime tables (`union_by_name`; § Mixed state during
-  the patch). The BigQuery schedule external tables (`tf/bigquery.tf`,
+  column, present in every version. The BigQuery schedule external tables (`tf/bigquery.tf`,
   `gtfs_schedule.stops` and `gtfs_schedule.shapes`) autodetect their schema
   from the files rather than declaring it, so whether they show `geometry`,
   and as which type, is BigQuery's choice; not yet confirmed against the live
@@ -404,7 +302,7 @@ for a feed is a data-quality signal about that feed.
 
 A WKB point is 21 bytes a row before compression, and a LineString 9 bytes plus
 16 per point, against an encoded polyline's few characters per point. The cost
-was **measured, not assumed**, by patching one real day of each table locally
+was **measured, not assumed**, by rewriting one real day of each table locally
 (2026-12-23, the largest `vehicle_positions` feed in the inventory, and the
 larger of the two feeds that publish `shapes` and `stops`):
 
@@ -444,7 +342,8 @@ compressed. All 870 `stops.parquet` and 869
   — one new last column, one new file metadata key and one new object metadata
   key; nothing else moves.
 - [derived-data-outlives-raw](../principles.md#derived-data-outlives-raw) —
-  history is patched from the parquet files, which outlive the raw snapshots.
+  a file is rewritten as GeoParquet from itself, never recompacted from the
+  raw snapshots, which it outlives.
 
 **Local:**
 
@@ -452,6 +351,6 @@ compressed. All 870 `stops.parquet` and 869
   derived from the same row, never corrected, and always recomputable.
 - **Standards over conventions.** The files follow GeoParquet as published, with
   its defaults, so no reader needs to be told anything about them.
-- **The bucket is the truth about its own state.** Progress and completeness are
+- **The bucket is the truth about its own state.** Completeness is
   read from what the objects carry (the stamp), not from logs of the runs that
   wrote them.
