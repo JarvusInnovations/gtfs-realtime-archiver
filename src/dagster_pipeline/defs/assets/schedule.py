@@ -137,7 +137,7 @@ def write_schedule_version(
                 data = rewritten.data
                 geometry.add(table_name, rewritten.stats)
                 # The stamp rides the same upload as the content
-                # (specs/behaviors/geoparquet.md § Tracking progress).
+                # (specs/behaviors/geoparquet.md § The stamp).
                 blob.metadata = stamp_metadata()
             # Fixed, not guessed: the content types the existing objects carry,
             # whatever the host's MIME table says about .parquet.

@@ -260,8 +260,8 @@ logs.
 
 ## Reporting
 
-Compaction's partition metadata, schedule ingest's materialization metadata
-(`geometry`, keyed by table) both carry, per
+Compaction's partition metadata and schedule ingest's materialization
+metadata (`geometry`, keyed by table) both carry, per
 table: rows (`geometry_rows`), rows with a geometry (`geometry_non_null`),
 rows with a null geometry (`geometry_null`), and of those how many were null
 because the source was absent (`geometry_null_absent`) versus present but

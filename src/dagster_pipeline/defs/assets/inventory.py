@@ -33,7 +33,7 @@ class BucketScanResult:
         self.schedule_metadata: list[dict[str, str]] = []  # [{path, base64url, feed_digest}]
         # GeoParquet stamp coverage of vehicle_positions/stops/shapes and the
         # schedule stops/shapes files, counted from the same listing
-        # (specs/behaviors/geoparquet.md § Tracking progress)
+        # (specs/behaviors/geoparquet.md § The stamp)
         self.geoparquet = GeoParquetCoverage()
 
 

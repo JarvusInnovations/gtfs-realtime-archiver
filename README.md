@@ -95,9 +95,10 @@ FROM read_parquet('http://parquet.gtfsrt.io/vehicle_positions/date=2026-12-23/ba
 GeoPandas (`geopandas.read_parquet`) and QGIS/GDAL open the files as spatial
 data too. In BigQuery the column is `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a
 `GEOGRAPHY`. Every file has the column, including the ones written before
-GeoParquet was introduced, which a one-off backfill converted. In the schedule area, each version's `stops.parquet` and `shapes.parquet` are
-GeoParquet too: a Point per row from `stop_lon`/`stop_lat` or
-`shape_pt_lon`/`shape_pt_lat` (a `shapes.txt` row is one point of a shape).
+GeoParquet was introduced, which a one-off backfill converted. In the schedule
+area, each version's `stops.parquet` and `shapes.parquet` are GeoParquet too:
+a Point per row from `stop_lon`/`stop_lat` or `shape_pt_lon`/`shape_pt_lat` (a
+`shapes.txt` row is one point of a shape).
 See [specs/behaviors/geoparquet.md](specs/behaviors/geoparquet.md).
 
 ## Developer Quickstart

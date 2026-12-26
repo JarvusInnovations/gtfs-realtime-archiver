@@ -1458,7 +1458,7 @@ def compact_feed_tables(
             if spec.table_name in geometry_specs:
                 # The GeoParquet stamp rides the same upload as the content,
                 # so object metadata and file can never disagree
-                # (specs/behaviors/geoparquet.md § Tracking progress).
+                # (specs/behaviors/geoparquet.md § The stamp).
                 output_blob.metadata = stamp_metadata()
             output_blob.upload_from_file(buffer, content_type="application/octet-stream")
             context.log.info(

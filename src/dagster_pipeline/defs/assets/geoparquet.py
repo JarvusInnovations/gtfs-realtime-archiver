@@ -71,7 +71,7 @@ def parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
     return kwargs
 
 
-# ---- the object stamp (specs/behaviors/geoparquet.md § Tracking progress) --
+# ---- the object stamp (specs/behaviors/geoparquet.md § The stamp) -------
 
 # Custom metadata on the GCS object of every file written as GeoParquet,
 # set in the same upload as the content. Its value is the GeoParquet version
