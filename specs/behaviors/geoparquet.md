@@ -251,7 +251,7 @@ necessarily 0 once every file is stamped. Why:
 ## Tracking progress
 
 Progress of the history patch is read from the bucket itself, never from run
-logs. Why: [0008](../decisions/0008-object-stamp-is-the-progress-record.md).
+logs.
 
 - **The stamp.** Every file written as GeoParquet carries the custom object
   metadata `geoparquet: 1.1.0` on its GCS object (the key is `geoparquet`, the
