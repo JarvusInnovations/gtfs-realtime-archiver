@@ -444,3 +444,51 @@ def test_geoparquet_check_reports_mixed_feed_tables_as_information(
     evaluation = check_evaluation(result, GEOPARQUET_CHECK)
     assert evaluation.passed
     assert evaluation.metadata["mixed_feed_tables"].value == 0
+
+
+def schedule_object(stem: str, url: str, digest: str) -> dict[str, int]:
+    return {
+        f"schedules/base64url={encode_base64url(url)}/_feed_digest={digest}/{stem}.parquet": 1234
+    }
+
+
+def test_geoparquet_check_counts_schedule_stops_and_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The schedule stops.parquet and shapes.parquet are counted beside the
+    realtime tables; every other schedule file is not."""
+    vp = parquet_object("vehicle_positions", HTTPS_URL, DAY)
+    stops_a = schedule_object("stops", HTTPS_URL, "v1:aa")
+    stops_b = schedule_object("stops", HTTPS_URL, "v1:bb")
+    shapes_a = schedule_object("shapes", HTTPS_URL, "v1:aa")
+    routes = schedule_object("routes", HTTPS_URL, "v1:aa")  # not spatial: never counted
+    parquet = {**vp, **stops_a, **stops_b, **shapes_a, **routes}
+    result, client = materialize_inventory(
+        monkeypatch, {}, parquet, stamped=[*vp, *stops_a, *shapes_a]
+    )
+    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
+    assert not evaluation.passed
+    assert evaluation.metadata["unstamped_count"].value == 1
+    assert evaluation.metadata["oldest_unstamped_date"].value == ""  # no date on schedules
+    assert "oldest" not in evaluation.description
+    coverage = evaluation.metadata["coverage"].value
+    assert coverage["schedule_stops"] == {
+        "total": 2,
+        "stamped": 1,
+        "remaining": 1,
+        "oldest_unstamped_date": None,
+        "newest_unstamped_date": None,
+        "feed_tables": 1,
+        # v1:aa (listed first by a glob) stamped while v1:bb is not
+        "mixed_feed_tables": 1,
+    }
+    assert coverage["schedule_shapes"]["total"] == 1
+    assert coverage["schedule_shapes"]["remaining"] == 0
+    assert evaluation.metadata["mixed"].value == {"schedule_stops": [encode_base64url(HTTPS_URL)]}
+    # the published inventories keep their shapes
+    assert client.buckets[PARQUET].uploads["schedules.json"] == "[]"
+
+    result, _ = materialize_inventory(
+        monkeypatch, {}, parquet, stamped=[*vp, *stops_a, *stops_b, *shapes_a]
+    )
+    assert check_evaluation(result, GEOPARQUET_CHECK).passed
