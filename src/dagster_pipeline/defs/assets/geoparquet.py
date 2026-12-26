@@ -1,14 +1,16 @@
-"""GeoParquet 1.1 geometry for the spatial RT tables.
+"""GeoParquet 1.1 geometry for the spatial tables, realtime and schedule.
 
-See specs/behaviors/geoparquet.md. vehicle_positions, stops and shapes carry
-a last `geometry` column (WKB, nullable) derived ONLY from other columns of
-the same row, plus the file-level `geo` metadata key. Because the geometry
-depends on nothing the parquet row lacks, compaction (new days) and the
-history patch job (existing files) share this module and produce the same
-bytes.
+See specs/behaviors/geoparquet.md. The realtime vehicle_positions, stops and
+shapes files and the schedule stops.parquet and shapes.parquet files carry a
+last `geometry` column (WKB, nullable) derived ONLY from other columns of the
+same row, plus the file-level `geo` metadata key. Because the geometry
+depends on nothing the parquet row lacks, compaction (new days), schedule
+ingest (new versions) and the history patch job (existing files) share this
+module and produce the same bytes.
 
-Coordinates are x = longitude, y = latitude, float64 widened from the stored
-float32 (exact), never rounded or reprojected. The scalar columns stay the
+Coordinates are x = longitude, y = latitude, never rounded or reprojected:
+float64 widened from the stored float32 (exact) in the realtime tables, and
+parsed from GTFS text in the schedule tables. The scalar columns stay the
 record; a pair that is not a valid position yields a NULL geometry and is
 counted, never "fixed".
 """
@@ -81,6 +83,54 @@ SPATIAL_OBJECT_PATTERN = re.compile(
     r"/date=(?P<date>\d{4}-\d{2}-\d{2})/base64url=(?P<base64url>[A-Za-z0-9_-]+)/data\.parquet$"
 )
 
+# Schedule files have a feed and a version digest, no date
+# (schedules/base64url=<feed>/_feed_digest=<digest>/<table>.parquet).
+SCHEDULE_OBJECT_PATTERN = re.compile(
+    r"^schedules/base64url=(?P<base64url>[A-Za-z0-9_-]+)"
+    r"/_feed_digest=(?P<feed_digest>[^/]+)/(?P<file>stops|shapes)\.parquet$"
+)
+SCHEDULE_PREFIX = "schedules/base64url="
+# Schedule file stem -> table name used by the patch, status and coverage
+SCHEDULE_TABLES = {"stops": "schedule_stops", "shapes": "schedule_shapes"}
+
+
+class SpatialObject(NamedTuple):
+    """One spatial parquet object, parsed from its name.
+
+    `date` is the realtime partition date, None for a schedule file. `order`
+    is the key a glob over one feed-table lists the file by: the date for a
+    realtime file, the feed digest for a schedule file. A plain glob read
+    takes its schema from the file that sorts first."""
+
+    table: str
+    base64url: str
+    date: str | None
+    order: str
+
+
+def spatial_object(name: str) -> SpatialObject | None:
+    """Parse a spatial data file's object name; None for any other object."""
+    match = SPATIAL_OBJECT_PATTERN.match(name)
+    if match:
+        day = match.group("date")
+        return SpatialObject(match.group("table"), match.group("base64url"), day, day)
+    match = SCHEDULE_OBJECT_PATTERN.match(name)
+    if match:
+        return SpatialObject(
+            SCHEDULE_TABLES[match.group("file")],
+            match.group("base64url"),
+            None,
+            match.group("feed_digest"),
+        )
+    return None
+
+
+def listing_prefix(table_name: str) -> str:
+    """The object prefix one listing of `table_name` takes."""
+    if table_name in SCHEDULE_TABLES.values():
+        return SCHEDULE_PREFIX
+    return f"{table_name}/date="
+
 
 def is_stamped(object_metadata: dict[str, str] | None) -> bool:
     """True when the object carries the GeoParquet stamp (any version)."""
@@ -96,17 +146,19 @@ def stamp_metadata(object_metadata: dict[str, str] | None = None) -> dict[str, s
 class TableCoverage:
     """Stamp coverage for one spatial table, from one bucket listing.
 
-    A feed-table (one table, one feed) is MIXED when some date is stamped
-    while a newer date is not. A plain glob read (no union_by_name) takes its
-    schema from the oldest file and fails when that file has `geometry` and a
-    later one does not. Expected, and accepted, while the patch runs; it is
-    reported as information, not a failure."""
+    A feed-table (one table, one feed) is MIXED when a file that sorts
+    earlier in a glob (an older date; for a schedule table, a smaller feed
+    digest) is stamped while a later one is not. A plain glob read (no
+    union_by_name) takes its schema from the first file and fails when that
+    file has `geometry` and a later one does not. Expected, and accepted,
+    while the patch runs; it is reported as information, not a failure.
+    Schedule files have no date, so their unstamped date span stays None."""
 
     total: int = 0
     stamped: int = 0
     oldest_unstamped: str | None = None
     newest_unstamped: str | None = None
-    # base64url -> [oldest stamped date, newest unstamped date]
+    # base64url -> [first stamped order key, last unstamped order key]
     _feeds: dict[str, list[str | None]] = field(default_factory=dict, repr=False)
 
     @property
@@ -128,16 +180,23 @@ class TableCoverage:
     def mixed(self) -> int:
         return len(self.mixed_feeds())
 
-    def add(self, day: str, stamped: bool, base64url: str = "") -> None:
+    def add(
+        self, day: str | None, stamped: bool, base64url: str = "", order: str | None = None
+    ) -> None:
+        """Count one file. `order` (default: `day`) is its glob sort key
+        within the feed-table; `day` is None for a file with no date."""
+        key = order if order is not None else (day or "")
         self.total += 1
         feed = self._feeds.setdefault(base64url, [None, None])
         if stamped:
             self.stamped += 1
-            if feed[0] is None or day < feed[0]:
-                feed[0] = day
+            if feed[0] is None or key < feed[0]:
+                feed[0] = key
             return
-        if feed[1] is None or day > feed[1]:
-            feed[1] = day
+        if feed[1] is None or key > feed[1]:
+            feed[1] = key
+        if day is None:
+            return
         if self.oldest_unstamped is None or day < self.oldest_unstamped:
             self.oldest_unstamped = day
         if self.newest_unstamped is None or day > self.newest_unstamped:
@@ -157,7 +216,8 @@ class TableCoverage:
 
 @dataclass
 class GeoParquetCoverage:
-    """Stamp coverage across the three spatial tables."""
+    """Stamp coverage across the spatial tables: the three realtime tables
+    and the schedule stops and shapes files."""
 
     by_table: dict[str, TableCoverage] = field(
         default_factory=lambda: {name: TableCoverage() for name in GEOMETRY_SPECS}
@@ -165,11 +225,11 @@ class GeoParquetCoverage:
 
     def add_object(self, name: str, object_metadata: dict[str, str] | None) -> bool:
         """Count one listed object; False when it is not a spatial data file."""
-        match = SPATIAL_OBJECT_PATTERN.match(name)
-        if not match:
+        obj = spatial_object(name)
+        if obj is None:
             return False
-        self.by_table[match.group("table")].add(
-            match.group("date"), is_stamped(object_metadata), match.group("base64url")
+        self.by_table[obj.table].add(
+            obj.date, is_stamped(object_metadata), obj.base64url, order=obj.order
         )
         return True
 
@@ -259,7 +319,15 @@ GEOMETRY_SPECS: dict[str, GeometrySpec] = {
     "vehicle_positions": GeometrySpec("Point", ("longitude", "latitude")),
     "stops": GeometrySpec("Point", ("stop_lon", "stop_lat")),
     "shapes": GeometrySpec("LineString", ("encoded_polyline",)),
+    # Schedule files (SCHEDULE_TABLES): one point per row, coordinates as
+    # GTFS text. A shapes.txt row is one point of a shape.
+    "schedule_stops": GeometrySpec("Point", ("stop_lon", "stop_lat")),
+    "schedule_shapes": GeometrySpec("Point", ("shape_pt_lon", "shape_pt_lat")),
 }
+
+# A GTFS decimal coordinate: optional sign, digits with an optional
+# fraction, optional exponent. ASCII digits only.
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def is_valid_position(lon: float, lat: float) -> bool:
@@ -325,13 +393,34 @@ def _as_array(column: pa.Array | pa.ChunkedArray) -> pa.Array:
     return column
 
 
+def _parse_coordinate(text: str | None) -> float | None:
+    """None when absent (null or blank, as GTFS omits a value); NaN when
+    present but not a number, so the valid-position rule counts it invalid."""
+    if text is None:
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    return float(text) if _NUMBER.fullmatch(text) else math.nan
+
+
+def coordinates_float64(column: pa.Array | pa.ChunkedArray) -> pa.Array:
+    """A coordinate column as float64. Numbers are widened exactly; text is
+    parsed, a blank or null value becoming null and an unparseable one NaN."""
+    array = _as_array(column)
+    if pa.types.is_string(array.type) or pa.types.is_large_string(array.type):
+        return pa.array([_parse_coordinate(v) for v in array.to_pylist()], pa.float64())
+    return pc.cast(array, pa.float64())
+
+
 def point_geometries(
     lon: pa.Array | pa.ChunkedArray, lat: pa.Array | pa.ChunkedArray
 ) -> tuple[pa.Array, GeometryStats]:
     """WKB Points from longitude/latitude columns. Validity and the extent
-    are computed with Arrow kernels; packing is one struct call per row."""
-    lon64 = pc.cast(_as_array(lon), pa.float64())
-    lat64 = pc.cast(_as_array(lat), pa.float64())
+    are computed with Arrow kernels; packing is one struct call per row.
+    Text columns (GTFS schedule files) are parsed first (coordinates_float64)."""
+    lon64 = coordinates_float64(lon)
+    lat64 = coordinates_float64(lat)
     absent = pc.or_kleene(pc.is_null(lon64), pc.is_null(lat64))
     valid = pc.fill_null(
         pc.and_kleene(
@@ -393,12 +482,20 @@ def polyline_geometries(polylines: pa.Array | pa.ChunkedArray) -> tuple[pa.Array
 
 
 def build_geometry(table: pa.Table, spec: GeometrySpec) -> tuple[pa.Array, GeometryStats]:
-    """The geometry column for `table`, from its own columns only."""
+    """The geometry column for `table`, from its own columns only. A source
+    column the file does not have (a GTFS file may omit an optional column)
+    reads as all null, so every geometry is null and counted absent."""
+
+    def source(name: str) -> pa.Array | pa.ChunkedArray:
+        if name in table.column_names:
+            return table.column(name)
+        return pa.nulls(table.num_rows, pa.string())
+
     if spec.geometry_type == "Point":
         lon_name, lat_name = spec.source_columns
-        return point_geometries(table.column(lon_name), table.column(lat_name))
+        return point_geometries(source(lon_name), source(lat_name))
     (polyline_name,) = spec.source_columns
-    return polyline_geometries(table.column(polyline_name))
+    return polyline_geometries(source(polyline_name))
 
 
 def with_geometry(table: pa.Table, spec: GeometrySpec) -> tuple[pa.Table, GeometryStats]:

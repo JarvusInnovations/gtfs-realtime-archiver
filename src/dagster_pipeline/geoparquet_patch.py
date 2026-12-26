@@ -1,21 +1,24 @@
 """One-off, restartable GeoParquet patch of existing parquet files.
 
 specs/behaviors/geoparquet.md § Bringing history up. Each vehicle_positions,
-stops and shapes file is rewritten FROM ITSELF: read it, append `geometry`
-computed from its own columns, add the `geo` key, verify every pre-existing
-column is unchanged, and replace the object only if its generation is still
-the one that was read.
+stops and shapes file, and each schedule stops.parquet and shapes.parquet
+(tables schedule_stops and schedule_shapes), is rewritten FROM ITSELF: read
+it, append `geometry` computed from its own columns, add the `geo` key,
+verify every pre-existing column is unchanged, and replace the object only
+if its generation is still the one that was read.
 
 Runs as ONE Cloud Run job with many tasks (tf/geoparquet_patch.tf), never on
 a schedule and never through Dagster: each task takes the objects whose
 stable name hash falls in its shard (CLOUD_RUN_TASK_INDEX of
 CLOUD_RUN_TASK_COUNT, or --shard i/n by hand), so tasks never collide and
-any task can be rerun. Each task works newest date first, so the oldest
-files (which plain glob readers take their schema from) change last. Progress lives in the bucket: every file written as
-GeoParquet carries the object stamp (STAMP_KEY), counted by `status`.
+any task can be rerun. Each task works newest date first, then the schedule
+files by descending feed digest, so the files plain glob readers take their
+schema from (the oldest date, the smallest digest) change last. Progress
+lives in the bucket: every file written as GeoParquet carries the object
+stamp (STAMP_KEY), counted by `status`.
 
     python -m dagster_pipeline.geoparquet_patch status  [--json] [--anonymous]
-    python -m dagster_pipeline.geoparquet_patch dry-run [filters] [--shard i/n]
+    python -m dagster_pipeline.geoparquet_patch dry-run [filters] [--shard i/n] [--anonymous]
     python -m dagster_pipeline.geoparquet_patch patch   [filters] [--shard i/n]
 """
 
@@ -40,13 +43,14 @@ from dagster_pipeline.defs.assets.geoparquet import (
     GEO_METADATA_KEY,
     GEOMETRY_COLUMN,
     GEOMETRY_SPECS,
-    SPATIAL_OBJECT_PATTERN,
     GeometryStats,
     GeoParquetCoverage,
     TableGeometryStats,
     geo_metadata_json,
     is_stamped,
+    listing_prefix,
     parquet_writer_kwargs,
+    spatial_object,
     stamp_metadata,
     with_geometry,
 )
@@ -268,9 +272,12 @@ class Shard:
 WHOLE = Shard(0, 1)
 
 
-def _date_of(blob: _Blob) -> str:
-    match = SPATIAL_OBJECT_PATTERN.match(blob.name)
-    return match.group("date") if match else ""
+def _work_order(blob: _Blob) -> tuple[str, str]:
+    """Sort key, taken in reverse: newest date first, then (schedule files,
+    which have no date) by name, so within a feed the largest digest comes
+    first and the one a glob lists first changes last."""
+    obj = spatial_object(blob.name)
+    return ((obj.date or "") if obj else "", blob.name)
 
 
 def list_patch_targets(
@@ -282,19 +289,25 @@ def list_patch_targets(
     feed_url: str | None = None,
     shard: Shard = WHOLE,
 ) -> Iterator[_Blob]:
-    """This shard's `{table}/date=*/base64url=*/data.parquet` objects from ONE
-    listing of the table, optionally limited to dates in
-    [start_date, end_date] (either bound optional) and one feed. Listings
-    carry each object's custom metadata, so the stamp check costs no request."""
+    """This shard's objects of `table_name` from ONE listing of the table:
+    `{table}/date=*/base64url=*/data.parquet` for a realtime table, or
+    `schedules/base64url=*/_feed_digest=*/{stops,shapes}.parquet` for a
+    schedule table, optionally limited to one feed and to dates in
+    [start_date, end_date] (either bound optional). Schedule files have no
+    date, so a date bound excludes them. Listings carry each object's custom
+    metadata, so the stamp check costs no request."""
     only = encode_base64url(feed_url) if feed_url else None
-    for blob in client.list_blobs(bucket_name, prefix=f"{table_name}/date="):
-        match = SPATIAL_OBJECT_PATTERN.match(blob.name)
-        if not match or match.group("table") != table_name:
+    for blob in client.list_blobs(bucket_name, prefix=listing_prefix(table_name)):
+        obj = spatial_object(blob.name)
+        if obj is None or obj.table != table_name:
             continue
-        day = match.group("date")
-        if (start_date and day < start_date) or (end_date and day > end_date):
-            continue
-        if only and match.group("base64url") != only:
+        if start_date or end_date:
+            day = obj.date
+            if day is None:
+                continue
+            if (start_date and day < start_date) or (end_date and day > end_date):
+                continue
+        if only and obj.base64url != only:
             continue
         if not shard.owns(blob.name):
             continue
@@ -433,7 +446,7 @@ def patch_bucket(
             client, bucket_name, table_name, start_date, end_date, feed_url, shard
         )
     ]
-    targets.sort(key=lambda t: (_date_of(t[1]), t[1].name), reverse=True)
+    targets.sort(key=lambda t: _work_order(t[1]), reverse=True)
     for table_name, listed in targets:
         patch_object(bucket, listed, table_name, summary, log)
     return summary
@@ -443,17 +456,21 @@ def coverage_status(
     client: Any, bucket_name: str, tables: Iterable[str] = PATCH_TABLES
 ) -> GeoParquetCoverage:
     """Stamp coverage from one listing per table: total, stamped, remaining,
-    oldest and newest unstamped dates. Read-only."""
+    oldest and newest unstamped dates (none for the schedule tables, which
+    have no date). Read-only."""
     coverage = GeoParquetCoverage()
     for table_name in _check_tables(tables):
-        for blob in client.list_blobs(bucket_name, prefix=f"{table_name}/date="):
-            coverage.add_object(blob.name, blob.metadata)
+        for blob in client.list_blobs(bucket_name, prefix=listing_prefix(table_name)):
+            obj = spatial_object(blob.name)
+            if obj is not None and obj.table == table_name:
+                coverage.add_object(blob.name, blob.metadata)
     return coverage
 
 
 def format_status(coverage: GeoParquetCoverage) -> str:
     """Human-readable status table. `mixed` counts feed-tables with an older
-    date stamped while a newer one is not: expected while the patch runs."""
+    date (schedule tables: a smaller digest) stamped while a newer one is
+    not: expected while the patch runs."""
     header = (
         f"{'table':<18} {'total':>8} {'stamped':>8} {'remaining':>9} "
         f"{'feeds':>6} {'mixed':>6}  oldest..newest unstamped"
@@ -487,8 +504,11 @@ def _parser() -> argparse.ArgumentParser:
         )
         cmd.add_argument("--table", action="append", choices=PATCH_TABLES)
         cmd.add_argument("--json", action="store_true", help="machine-readable output")
+        if name != "patch":
+            cmd.add_argument(
+                "--anonymous", action="store_true", help="read without credentials (public bucket)"
+            )
         if name == "status":
-            cmd.add_argument("--anonymous", action="store_true", help="list without credentials")
             continue
         cmd.add_argument("--start-date", help="inclusive YYYY-MM-DD, with --end-date")
         cmd.add_argument("--end-date", help="inclusive YYYY-MM-DD, with --start-date")

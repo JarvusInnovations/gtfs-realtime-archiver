@@ -31,8 +31,9 @@ class BucketScanResult:
     def __init__(self) -> None:
         self.rt_parquet_files: list[dict[str, Any]] = []
         self.schedule_metadata: list[dict[str, str]] = []  # [{path, base64url, feed_digest}]
-        # GeoParquet stamp coverage of vehicle_positions/stops/shapes, counted
-        # from the same listing (specs/behaviors/geoparquet.md § Tracking progress)
+        # GeoParquet stamp coverage of vehicle_positions/stops/shapes and the
+        # schedule stops/shapes files, counted from the same listing
+        # (specs/behaviors/geoparquet.md § Tracking progress)
         self.geoparquet = GeoParquetCoverage()
 
 
@@ -64,9 +65,9 @@ def scan_bucket(
 
     for blob in bucket.list_blobs():
         name = blob.name
+        result.geoparquet.add_object(name, blob.metadata)
 
         if name.endswith("data.parquet"):
-            result.geoparquet.add_object(name, blob.metadata)
             match = _RT_PATTERN.match(name)
             if match:
                 result.rt_parquet_files.append(
@@ -413,12 +414,13 @@ GEOPARQUET_CHECK = "geoparquet_complete"
 
 
 def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult:
-    """ERROR while any vehicle_positions/stops/shapes file lacks the
-    GeoParquet object stamp: red until the history patch is done, and red
-    again if a regression ever writes an unstamped file. Pass/fail is only
-    "every file stamped". Feed-tables in the MIXED state (an older date
-    stamped while a newer one is not; plain glob readers without
-    union_by_name can fail on them) are reported as information."""
+    """ERROR while any vehicle_positions/stops/shapes file, or any schedule
+    stops.parquet/shapes.parquet, lacks the GeoParquet object stamp: red
+    until the history patch is done, and red again if a regression ever
+    writes an unstamped file. Pass/fail is only "every file stamped".
+    Feed-tables in the MIXED state (an older date, or for a schedule table
+    a smaller digest, stamped while a newer one is not; plain glob readers
+    without union_by_name can fail on them) are reported as information."""
     mixed = {name: cov.mixed_feeds() for name, cov in coverage.by_table.items() if cov.mixed}
     metadata: dict[str, Any] = {
         "unstamped_count": coverage.remaining,
@@ -433,15 +435,15 @@ def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult
             if coverage.mixed
             else ""
         )
+        oldest = f", oldest {coverage.oldest_unstamped}" if coverage.oldest_unstamped else ""
         return dg.AssetCheckResult(
             check_name=GEOPARQUET_CHECK,
             passed=False,
             severity=dg.AssetCheckSeverity.ERROR,
             metadata=metadata,
             description=(
-                f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp, "
-                f"oldest {coverage.oldest_unstamped}; run the geoparquet-patch Cloud Run job."
-                + mixed_note
+                f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp"
+                f"{oldest}; run the geoparquet-patch Cloud Run job." + mixed_note
             ),
         )
     return dg.AssetCheckResult(check_name=GEOPARQUET_CHECK, passed=True, metadata=metadata)
@@ -505,8 +507,9 @@ def _audit_metadata(reported: list[dict[str, Any]], window: list[date]) -> dict[
             name=GEOPARQUET_CHECK,
             asset="bucket_inventory",
             description=(
-                "Every vehicle_positions, stops and shapes file carries the GeoParquet "
-                "object stamp (specs/behaviors/geoparquet.md)"
+                "Every vehicle_positions, stops and shapes file, and every schedule "
+                "stops.parquet and shapes.parquet, carries the GeoParquet object stamp "
+                "(specs/behaviors/geoparquet.md)"
             ),
         ),
     ],

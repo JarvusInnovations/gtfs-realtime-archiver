@@ -500,7 +500,13 @@ def test_each_task_goes_newest_date_first_across_tables_and_feeds() -> None:
     dates = [name.split("/date=")[1][:10] for name in store.uploads]
     assert dates == sorted(dates, reverse=True)  # oldest files change last
     assert len(store.uploads) == 7
-    assert store.list_prefixes == ["vehicle_positions/date=", "stops/date=", "shapes/date="]
+    assert store.list_prefixes == [
+        "vehicle_positions/date=",
+        "stops/date=",
+        "shapes/date=",
+        "schedules/base64url=",
+        "schedules/base64url=",
+    ]
 
 
 def test_a_failure_is_counted_and_the_task_carries_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -557,7 +563,13 @@ def _status_store() -> FakeStore:
 def test_status_counts_from_one_listing_per_table() -> None:
     store = _status_store()
     coverage = gp.coverage_status(FakeClient(store), BUCKET)
-    assert store.list_prefixes == ["vehicle_positions/date=", "stops/date=", "shapes/date="]
+    assert store.list_prefixes == [
+        "vehicle_positions/date=",
+        "stops/date=",
+        "shapes/date=",
+        "schedules/base64url=",
+        "schedules/base64url=",
+    ]
     assert coverage.as_dict() == {
         "vehicle_positions": {
             "total": 3,
@@ -578,14 +590,17 @@ def test_status_counts_from_one_listing_per_table() -> None:
             "feed_tables": 1,
             "mixed_feed_tables": 0,
         },
-        "shapes": {
-            "total": 0,
-            "stamped": 0,
-            "remaining": 0,
-            "oldest_unstamped_date": None,
-            "newest_unstamped_date": None,
-            "feed_tables": 0,
-            "mixed_feed_tables": 0,
+        **{
+            table: {
+                "total": 0,
+                "stamped": 0,
+                "remaining": 0,
+                "oldest_unstamped_date": None,
+                "newest_unstamped_date": None,
+                "feed_tables": 0,
+                "mixed_feed_tables": 0,
+            }
+            for table in ("shapes", "schedule_stops", "schedule_shapes")
         },
     }
     assert store.downloads == []
@@ -724,3 +739,243 @@ def test_cli_canary_filters_and_failure_exit_code(
     argv[argv.index("2026-07-07")] = "2026-07-08"
     assert gp.main(argv, client=FakeClient(store)) == 2
     assert json.loads(capsys.readouterr().out)["files_failed"] == 1
+
+
+# ---- schedule files (specs/behaviors/geoparquet.md § Schedule tables) ------
+
+SCHEDULE_URL = "https://gtfs.example.com/schedule.zip"
+DIGEST_A = "v1:" + "a" * 64
+DIGEST_B = "v1:" + "b" * 64
+
+
+def _schedule_name(stem: str, digest: str = DIGEST_A, url: str = SCHEDULE_URL) -> str:
+    return f"schedules/base64url={encode_base64url(url)}/_feed_digest={digest}/{stem}.parquet"
+
+
+def _schedule_file(columns: dict[str, list[str | None]]) -> bytes:
+    """A schedule file as gtfs-digester writes it: every column text, one
+    row group, zstd at the default level."""
+    out = io.BytesIO()
+    table = pa.table({name: pa.array(values, pa.string()) for name, values in columns.items()})
+    pq.write_table(table, out, compression="zstd")
+    return out.getvalue()
+
+
+STOPS_COLUMNS: dict[str, list[str | None]] = {
+    "stop_id": ["s1", "s2", "s3", "s4", "s5", "node"],
+    "stop_name": ["One", "Two", "Three", "Four", "Five", ""],
+    "stop_lat": ["39.9526", " 40.5 ", "", None, "north", ""],
+    "stop_lon": ["-75.1652", "-74.0", "-75.0", "-75.0", "-75.0", ""],
+    "location_type": ["0", "0", "0", "0", "0", "3"],  # a generic node: no location
+}
+
+SHAPES_COLUMNS: dict[str, list[str | None]] = {
+    "shape_id": ["A", "A", "A", "B", "B"],
+    "shape_pt_lat": ["39.1", "39.2", "39.3", "91", "40.0"],
+    "shape_pt_lon": ["-75.1", "-75.2", "-75.3", "-75.0", "1e1"],
+    "shape_pt_sequence": ["1", "2", "10", "1", "2"],
+}
+
+
+def _put_schedule_files(store: FakeStore, digest: str = DIGEST_A) -> None:
+    store.put(_schedule_name("stops", digest), _schedule_file(STOPS_COLUMNS))
+    store.put(_schedule_name("shapes", digest), _schedule_file(SHAPES_COLUMNS))
+    store.put(_schedule_name("routes", digest), _schedule_file({"route_id": ["r1"]}))
+    store.put(
+        f"schedules/base64url={encode_base64url(SCHEDULE_URL)}/_feed_digest={digest}/metadata.json",
+        b"{}",
+    )
+
+
+def test_schedule_stops_text_coordinates_null_and_no_location() -> None:
+    original = _schedule_file(STOPS_COLUMNS)
+    patched = gp.patch_parquet_bytes(original, "schedule_stops")
+    old_t = pq.read_table(io.BytesIO(original))
+    new_t = pq.read_table(io.BytesIO(patched.data))
+    assert new_t.column_names == [*old_t.column_names, "geometry"]
+    for name in old_t.column_names:
+        assert new_t.column(name).equals(old_t.column(name)), name
+    geometry = new_t.column("geometry").to_pylist()
+    assert geometry[0] == point_wkb(-75.1652, 39.9526)  # parsed from text, exact decimal
+    assert geometry[1] == point_wkb(-74.0, 40.5)  # surrounding blanks ignored
+    assert geometry[2:] == [None] * 4
+    # blank, null and the generic node's blanks are absent; "north" is invalid
+    assert (patched.stats.with_geometry, patched.stats.null_absent) == (2, 3)
+    assert patched.stats.null_invalid == 1
+    geo = json.loads(pq.read_metadata(io.BytesIO(patched.data)).metadata[b"geo"])
+    assert geo["columns"]["geometry"] == {
+        "encoding": "WKB",
+        "geometry_types": ["Point"],
+        "bbox": [-75.1652, 39.9526, -74.0, 40.5],
+    }
+
+
+def test_schedule_stops_without_coordinate_columns_are_null_geometry() -> None:
+    original = _schedule_file({"stop_id": ["s1", "s2"], "stop_name": ["a", "b"]})
+    patched = gp.patch_parquet_bytes(original, "schedule_stops")
+    new_t = pq.read_table(io.BytesIO(patched.data))
+    assert new_t.column("geometry").to_pylist() == [None, None]
+    assert (patched.stats.null_absent, patched.stats.null_invalid) == (2, 0)
+    geo = json.loads(pq.read_metadata(io.BytesIO(patched.data)).metadata[b"geo"])
+    assert "bbox" not in geo["columns"]["geometry"]  # every geometry null
+
+
+def test_schedule_shapes_one_point_per_row_order_and_count_kept() -> None:
+    original = _schedule_file(SHAPES_COLUMNS)
+    patched = gp.patch_parquet_bytes(original, "schedule_shapes")
+    new_t = pq.read_table(io.BytesIO(patched.data))
+    assert new_t.num_rows == 5
+    assert new_t.column("shape_id").to_pylist() == SHAPES_COLUMNS["shape_id"]
+    assert new_t.column("shape_pt_sequence").to_pylist() == SHAPES_COLUMNS["shape_pt_sequence"]
+    gdf = geopandas.read_parquet(io.BytesIO(patched.data))
+    assert list(gdf.geometry.geom_type[:3]) == ["Point"] * 3
+    assert [(p.x, p.y) for p in gdf.geometry[:3]] == [(-75.1, 39.1), (-75.2, 39.2), (-75.3, 39.3)]
+    assert gdf.geometry.iloc[3] is None  # latitude 91: not a valid position
+    assert (gdf.geometry.iloc[4].x, gdf.geometry.iloc[4].y) == (10.0, 40.0)  # "1e1" parses
+    assert (patched.stats.with_geometry, patched.stats.null_invalid) == (4, 1)
+
+
+def test_schedule_verify_refuses_changed_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rewrite that also "normalized" the text coordinates is refused, and
+    over storage the file is left untouched."""
+    real_with_geometry = gp.with_geometry
+
+    def normalizing(table: pa.Table, spec: Any) -> tuple[pa.Table, Any]:
+        out, stats = real_with_geometry(table, spec)
+        idx = out.column_names.index("stop_lat")
+        lat = pa.array([v + "00" if v else v for v in out.column(idx).to_pylist()], pa.string())
+        return out.set_column(idx, out.schema.field(idx), lat), stats
+
+    monkeypatch.setattr(gp, "with_geometry", normalizing)
+    with pytest.raises(gp.PatchVerificationError, match="stop_lat differs"):
+        gp.patch_parquet_bytes(_schedule_file(STOPS_COLUMNS), "schedule_stops")
+
+    store = FakeStore()
+    _put_schedule_files(store)
+    before = store.objects[_schedule_name("stops")]
+    summary = _run(store, tables=["schedule_stops"], dry_run=False)
+    assert (summary.failed, summary.patched) == (1, 0)
+    assert store.uploads == []
+    assert store.objects[_schedule_name("stops")] is before
+
+
+def test_schedule_patch_over_storage_touches_only_stops_and_shapes() -> None:
+    store = FakeStore()
+    _put_schedule_files(store)
+    routes = _schedule_name("routes")
+    routes_before = store.objects[routes]
+    summary = _run(store, tables=["schedule_stops", "schedule_shapes"], dry_run=False)
+    assert (summary.seen, summary.patched, summary.failed) == (2, 2, 0)
+    assert sorted(store.uploads) == sorted([_schedule_name("stops"), _schedule_name("shapes")])
+    for stem in ("stops", "shapes"):
+        obj = store.objects[_schedule_name(stem)]
+        assert obj.metadata == {STAMP_KEY: STAMP_VALUE}
+        assert gp.is_geoparquet(pq.read_metadata(io.BytesIO(obj.data)))
+    assert store.objects[routes] is routes_before  # non-spatial schedule table untouched
+    assert store.list_prefixes == ["schedules/base64url=", "schedules/base64url="]
+    meta = summary.geometry.as_metadata()
+    assert meta["schedule_stops"]["geometry_non_null"] == 2
+    assert meta["schedule_shapes"]["geometry_rows"] == 5
+
+    # idempotent: a rerun skips both from the listing alone
+    store.downloads.clear()
+    again = _run(store, tables=["schedule_stops", "schedule_shapes"], dry_run=False)
+    assert (again.skipped_done, again.patched) == (2, 0)
+    assert store.downloads == []
+
+
+def test_default_tables_include_schedules_and_dated_files_come_first() -> None:
+    store = FakeStore()
+    _put_schedule_files(store, DIGEST_A)
+    _put_schedule_files(store, DIGEST_B)
+    store.put(_vp_name("2026-07-01"), _old_vp_file([[(-75.0, 40.0)]]))
+    summary = _run(store, dry_run=False)
+    assert summary.patched == 5
+    assert store.uploads[0] == _vp_name("2026-07-01")
+    # then the schedule files by descending name: digest B before digest A,
+    # so the version a glob lists first changes last
+    assert store.uploads[1:] == sorted(store.uploads[1:], reverse=True)
+    assert all(DIGEST_B in name for name in store.uploads[1:3])
+
+
+def test_schedule_files_filtered_by_feed_and_left_out_by_a_date_bound() -> None:
+    store = FakeStore()
+    _put_schedule_files(store)
+    other = "https://other.example.com/gtfs.zip"
+    store.put(_schedule_name("stops", url=other), _schedule_file(STOPS_COLUMNS))
+    tables = ["schedule_stops", "schedule_shapes"]
+    assert _run(store, tables=tables).would_patch == 3
+    assert _run(store, tables=tables, feed_url=SCHEDULE_URL).would_patch == 2
+    assert _run(store, tables=tables, start_date="2026-01-01").seen == 0
+
+
+def test_schedule_files_are_sharded_with_everything_else() -> None:
+    names = [
+        _schedule_name(stem, f"v1:{d:064x}", f"https://f{f}.example.com/gtfs.zip")
+        for stem in ("stops", "shapes")
+        for d in range(20)
+        for f in range(4)
+    ]
+    owners = [[n for n in names if gp.Shard(i, 32).owns(n)] for i in range(32)]
+    assert sorted(n for shard in owners for n in shard) == sorted(names)
+    assert sum(1 for shard in owners if shard) > 16
+
+
+def test_schedule_dry_run_and_status_counts(capsys: pytest.CaptureFixture[str]) -> None:
+    store = FakeStore()
+    _put_schedule_files(store, DIGEST_A)
+    _put_schedule_files(store, DIGEST_B)
+    # digest A (listed first by a glob) already stamped, B not: mixed
+    for stem in ("stops", "shapes"):
+        name = _schedule_name(stem, DIGEST_A)
+        store.objects[name] = FakeObject(
+            gp.patch_parquet_bytes(store.objects[name].data, f"schedule_{stem}").data,
+            store.next_generation(),
+            {STAMP_KEY: STAMP_VALUE},
+        )
+    argv = ["dry-run", "--bucket", BUCKET, "--table", "schedule_stops", "--table"]
+    assert gp.main([*argv, "schedule_shapes", "--json"], client=FakeClient(store)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["files_seen"], summary["files_would_patch"]) == (4, 2)
+    assert summary["files_skipped_done"] == 2
+    assert store.uploads == []
+
+    assert gp.main(["status", "--bucket", BUCKET, "--json"], client=FakeClient(store)) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert list(status) == [
+        "vehicle_positions",
+        "stops",
+        "shapes",
+        "schedule_stops",
+        "schedule_shapes",
+    ]
+    for table in ("schedule_stops", "schedule_shapes"):
+        assert status[table] == {
+            "total": 2,
+            "stamped": 1,
+            "remaining": 1,
+            "oldest_unstamped_date": None,  # schedule files have no date
+            "newest_unstamped_date": None,
+            "feed_tables": 1,
+            "mixed_feed_tables": 1,
+        }
+    assert gp.main(["status", "--bucket", BUCKET], client=FakeClient(store)) == 0
+    text = capsys.readouterr().out
+    assert "schedule_shapes" in text and "schedule_stops" in text
+
+
+def test_dry_run_accepts_anonymous(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = FakeStore()
+    _put_schedule_files(store)
+    from google.cloud import storage
+
+    monkeypatch.setattr(
+        storage.Client, "create_anonymous_client", staticmethod(lambda: FakeClient(store))
+    )
+    argv = ["dry-run", "--bucket", BUCKET, "--anonymous", "--table", "schedule_stops", "--json"]
+    assert gp.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["files_would_patch"] == 1
+    with pytest.raises(SystemExit):
+        gp.main(["patch", "--bucket", BUCKET, "--anonymous"])  # writes need credentials
