@@ -1,11 +1,12 @@
 {
-  "version": 1,
   "skills": {
     "specops": {
-      "source": "JarvusInnovations/specops",
-      "sourceType": "github",
+      "commit": "c77206918b13b949b2536095c47d5621a5e33ffd",
+      "computedHash": "766ea763221e2b8e6fdf4cb411da3cbc28ce2e927e31dc8ce471062a9c03e55f",
       "skillPath": "skills/specops/SKILL.md",
-      "computedHash": "e6442065c240ae62abfa266aa66094fb1dbe028aad96e4246f859bfa23d8a8df"
+      "source": "JarvusInnovations/specops",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
