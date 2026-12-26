@@ -130,8 +130,7 @@ detector until then.
   one-row-per-innermost-repeated-element grain (rationale and retrospective in
   DESIGN.md); the entity-grain tables added later (#95–#97) deliberately use
   one-row-per-entity with repeated structures JSON-encoded whole, so unnesting
-  is a downstream transform concern. Why:
-  [0003](../decisions/0003-entity-grain-for-new-entity-tables.md).
+  is a downstream transform concern.
 - `trip_updates`, `trip_modifications`, `shapes`, and `stops` are the four
   outputs of **one non-subsettable multi-asset**: producers publish
   trip_modifications/shape/stop entities inside trip_updates feed URLs, so all

@@ -45,8 +45,6 @@ question, unchanged).
 
 ## Design decisions
 
-Decision records (written after the merge): [0003 entity grain](../specs/decisions/0003-entity-grain-for-new-entity-tables.md).
-
 1. **Grain: one row per FeedEntity — the message grain.** Repeated structures
    are JSON-encoded columns, unnesting happens downstream at query/transform
    time. This deliberately does NOT extend the one-row-per-innermost-element
