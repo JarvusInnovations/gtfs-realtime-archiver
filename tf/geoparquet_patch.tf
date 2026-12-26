@@ -97,7 +97,6 @@ resource "google_cloud_run_v2_job" "geoparquet_patch" {
   depends_on = [
     google_storage_bucket_iam_member.geoparquet_patch_parquet,
     google_artifact_registry_repository_iam_member.geoparquet_patch_reader,
+    google_service_account_iam_member.github_actions_can_use_geoparquet_patch,
   ]
-
-  depends_on = [google_service_account_iam_member.github_actions_can_use_geoparquet_patch]
 }
