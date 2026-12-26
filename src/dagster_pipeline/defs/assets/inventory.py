@@ -415,26 +415,15 @@ GEOPARQUET_CHECK = "geoparquet_complete"
 
 def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult:
     """ERROR while any vehicle_positions/stops/shapes file, or any schedule
-    stops.parquet/shapes.parquet, lacks the GeoParquet object stamp: red
-    until the history patch is done, and red again if a regression ever
-    writes an unstamped file. Pass/fail is only "every file stamped".
-    Feed-tables in the MIXED state (an older date, or for a schedule table
-    a smaller digest, stamped while a newer one is not; plain glob readers
-    without union_by_name can fail on them) are reported as information."""
-    mixed = {name: cov.mixed_feeds() for name, cov in coverage.by_table.items() if cov.mixed}
+    stops.parquet/shapes.parquet, lacks the GeoParquet object stamp. Every
+    such file is stamped, so red means a writer regression produced an
+    unstamped one. Pass/fail is only "every file stamped"."""
     metadata: dict[str, Any] = {
         "unstamped_count": coverage.remaining,
         "oldest_unstamped_date": coverage.oldest_unstamped or "",
-        "mixed_feed_tables": coverage.mixed,
-        "mixed": dg.MetadataValue.json(mixed),
         "coverage": dg.MetadataValue.json(coverage.as_dict()),
     }
     if coverage.remaining:
-        mixed_note = (
-            f" {coverage.mixed} feed-table(s) are mixed (older date stamped, newer not)."
-            if coverage.mixed
-            else ""
-        )
         oldest = f", oldest {coverage.oldest_unstamped}" if coverage.oldest_unstamped else ""
         return dg.AssetCheckResult(
             check_name=GEOPARQUET_CHECK,
@@ -443,7 +432,8 @@ def geoparquet_check_result(coverage: GeoParquetCoverage) -> dg.AssetCheckResult
             metadata=metadata,
             description=(
                 f"{coverage.remaining} spatial parquet file(s) lack the GeoParquet stamp"
-                f"{oldest}; run the geoparquet-patch Cloud Run job." + mixed_note
+                f"{oldest}; a writer produced a spatial file without GeoParquet "
+                "(specs/behaviors/geoparquet.md § The stamp)."
             ),
         )
     return dg.AssetCheckResult(check_name=GEOPARQUET_CHECK, passed=True, metadata=metadata)

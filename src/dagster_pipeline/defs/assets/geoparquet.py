@@ -4,9 +4,9 @@ See specs/behaviors/geoparquet.md. The realtime vehicle_positions, stops and
 shapes files and the schedule stops.parquet and shapes.parquet files carry a
 last `geometry` column (WKB, nullable) derived ONLY from other columns of the
 same row, plus the file-level `geo` metadata key. Because the geometry
-depends on nothing the parquet row lacks, compaction (new days), schedule
-ingest (new versions) and the history patch job (existing files) share this
-module and produce the same bytes.
+depends on nothing the parquet row lacks, a file can also be rewritten as
+GeoParquet from itself (rewrite_as_geoparquet), which schedule ingest does
+to gtfs-digester's stops.parquet and shapes.parquet.
 
 Coordinates are x = longitude, y = latitude, never rounded or reprojected:
 float64 widened from the stored float32 (exact) in the realtime tables, and
@@ -15,6 +15,7 @@ record; a pair that is not a valid position yields a NULL geometry and is
 counted, never "fixed".
 """
 
+import io
 import json
 import math
 import re
@@ -25,6 +26,7 @@ from typing import Any, Literal, NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 GEOMETRY_COLUMN = "geometry"
 GEOPARQUET_VERSION = "1.1.0"
@@ -42,8 +44,8 @@ _WKB_LITTLE_ENDIAN = 1
 _WKB_POINT_TYPE = 1
 _WKB_LINESTRING_TYPE = 2
 
-# Compaction's writer settings, shared with the patch job so a patched file
-# and a freshly compacted one are written the same way.
+# Compaction's writer settings, shared with rewrite_as_geoparquet so a
+# rewritten file and a freshly compacted one are written the same way.
 PARQUET_COMPRESSION = "zstd"
 PARQUET_COMPRESSION_LEVEL = 9
 
@@ -72,9 +74,8 @@ def parquet_writer_kwargs(schema: pa.Schema) -> dict[str, Any]:
 # ---- the object stamp (specs/behaviors/geoparquet.md § Tracking progress) --
 
 # Custom metadata on the GCS object of every file written as GeoParquet,
-# set in the same upload as the content (or by a metadata-only patch of a
-# file found already valid). Its value is the GeoParquet version the file
-# conforms to. The stamp, not any run log, is the record of patch progress.
+# set in the same upload as the content. Its value is the GeoParquet version
+# the file conforms to. The stamp, not any run log, is what coverage counts.
 STAMP_KEY = "geoparquet"
 STAMP_VALUE = GEOPARQUET_VERSION
 
@@ -90,22 +91,18 @@ SCHEDULE_OBJECT_PATTERN = re.compile(
     r"/_feed_digest=(?P<feed_digest>[^/]+)/(?P<file>stops|shapes)\.parquet$"
 )
 SCHEDULE_PREFIX = "schedules/base64url="
-# Schedule file stem -> table name used by the patch, status and coverage
+# Schedule file stem -> table name used by status and coverage
 SCHEDULE_TABLES = {"stops": "schedule_stops", "shapes": "schedule_shapes"}
 
 
 class SpatialObject(NamedTuple):
     """One spatial parquet object, parsed from its name.
 
-    `date` is the realtime partition date, None for a schedule file. `order`
-    is the key a glob over one feed-table lists the file by: the date for a
-    realtime file, the feed digest for a schedule file. A plain glob read
-    takes its schema from the file that sorts first."""
+    `date` is the realtime partition date, None for a schedule file."""
 
     table: str
     base64url: str
     date: str | None
-    order: str
 
 
 def spatial_object(name: str) -> SpatialObject | None:
@@ -113,15 +110,10 @@ def spatial_object(name: str) -> SpatialObject | None:
     match = SPATIAL_OBJECT_PATTERN.match(name)
     if match:
         day = match.group("date")
-        return SpatialObject(match.group("table"), match.group("base64url"), day, day)
+        return SpatialObject(match.group("table"), match.group("base64url"), day)
     match = SCHEDULE_OBJECT_PATTERN.match(name)
     if match:
-        return SpatialObject(
-            SCHEDULE_TABLES[match.group("file")],
-            match.group("base64url"),
-            None,
-            match.group("feed_digest"),
-        )
+        return SpatialObject(SCHEDULE_TABLES[match.group("file")], match.group("base64url"), None)
     return None
 
 
@@ -146,20 +138,15 @@ def stamp_metadata(object_metadata: dict[str, str] | None = None) -> dict[str, s
 class TableCoverage:
     """Stamp coverage for one spatial table, from one bucket listing.
 
-    A feed-table (one table, one feed) is MIXED when a file that sorts
-    earlier in a glob (an older date; for a schedule table, a smaller feed
-    digest) is stamped while a later one is not. A plain glob read (no
-    union_by_name) takes its schema from the first file and fails when that
-    file has `geometry` and a later one does not. Expected, and accepted,
-    while the patch runs; it is reported as information, not a failure.
-    Schedule files have no date, so their unstamped date span stays None."""
+    Every spatial file is expected to carry the stamp; an unstamped one is a
+    writer regression. Schedule files have no date, so their unstamped date
+    span stays None."""
 
     total: int = 0
     stamped: int = 0
     oldest_unstamped: str | None = None
     newest_unstamped: str | None = None
-    # base64url -> [first stamped order key, last unstamped order key]
-    _feeds: dict[str, list[str | None]] = field(default_factory=dict, repr=False)
+    _feeds: set[str] = field(default_factory=set, repr=False)
 
     @property
     def remaining(self) -> int:
@@ -169,32 +156,13 @@ class TableCoverage:
     def feed_tables(self) -> int:
         return len(self._feeds)
 
-    def mixed_feeds(self) -> list[str]:
-        return sorted(
-            b64
-            for b64, (oldest_stamped, newest_unstamped) in self._feeds.items()
-            if oldest_stamped and newest_unstamped and oldest_stamped < newest_unstamped
-        )
-
-    @property
-    def mixed(self) -> int:
-        return len(self.mixed_feeds())
-
-    def add(
-        self, day: str | None, stamped: bool, base64url: str = "", order: str | None = None
-    ) -> None:
-        """Count one file. `order` (default: `day`) is its glob sort key
-        within the feed-table; `day` is None for a file with no date."""
-        key = order if order is not None else (day or "")
+    def add(self, day: str | None, stamped: bool, base64url: str = "") -> None:
+        """Count one file; `day` is None for a file with no date."""
         self.total += 1
-        feed = self._feeds.setdefault(base64url, [None, None])
+        self._feeds.add(base64url)
         if stamped:
             self.stamped += 1
-            if feed[0] is None or key < feed[0]:
-                feed[0] = key
             return
-        if feed[1] is None or key > feed[1]:
-            feed[1] = key
         if day is None:
             return
         if self.oldest_unstamped is None or day < self.oldest_unstamped:
@@ -210,7 +178,6 @@ class TableCoverage:
             "oldest_unstamped_date": self.oldest_unstamped,
             "newest_unstamped_date": self.newest_unstamped,
             "feed_tables": self.feed_tables,
-            "mixed_feed_tables": self.mixed,
         }
 
 
@@ -228,18 +195,12 @@ class GeoParquetCoverage:
         obj = spatial_object(name)
         if obj is None:
             return False
-        self.by_table[obj.table].add(
-            obj.date, is_stamped(object_metadata), obj.base64url, order=obj.order
-        )
+        self.by_table[obj.table].add(obj.date, is_stamped(object_metadata), obj.base64url)
         return True
 
     @property
     def remaining(self) -> int:
         return sum(t.remaining for t in self.by_table.values())
-
-    @property
-    def mixed(self) -> int:
-        return sum(t.mixed for t in self.by_table.values())
 
     @property
     def oldest_unstamped(self) -> str | None:
@@ -541,3 +502,108 @@ class TableGeometryStats:
 
     def as_metadata(self) -> dict[str, dict[str, int]]:
         return {name: s.as_metadata() for name, s in sorted(self.by_table.items())}
+
+
+# ---- rewriting a file from itself (§ Rewriting a file from itself) --------
+
+ARROW_SCHEMA_KEY = b"ARROW:schema"
+
+
+class RewriteVerificationError(Exception):
+    """The rewritten file is not the original plus exactly one column."""
+
+
+@dataclass
+class RewrittenFile:
+    data: bytes
+    stats: GeometryStats
+
+
+def _float_bits(array: pa.Array) -> pa.Array:
+    """Reinterpret floats as same-width ints so comparison is bitwise:
+    NaN equals itself, -0.0 differs from 0.0."""
+    if pa.types.is_float32(array.type):
+        return array.view(pa.int32())
+    if pa.types.is_float64(array.type):
+        return array.view(pa.int64())
+    return array
+
+
+def _columns_identical(a: pa.ChunkedArray | pa.Array, b: pa.ChunkedArray | pa.Array) -> bool:
+    a_arr = a.combine_chunks() if isinstance(a, pa.ChunkedArray) else a
+    b_arr = b.combine_chunks() if isinstance(b, pa.ChunkedArray) else b
+    if a_arr.type != b_arr.type or a_arr.null_count != b_arr.null_count:
+        return False
+    return bool(_float_bits(a_arr).equals(_float_bits(b_arr)))
+
+
+def verify_rewrite(original: pq.ParquetFile, rewritten: pq.ParquetFile) -> None:
+    """Same row count, same row groups, the original schema plus exactly one
+    last `geometry` column, every pre-existing column equal value for value
+    (bitwise for floats, nulls included), and a `geo` key."""
+    old_meta, new_meta = original.metadata, rewritten.metadata
+    if new_meta.num_rows != old_meta.num_rows:
+        raise RewriteVerificationError(
+            f"row count {new_meta.num_rows} != original {old_meta.num_rows}"
+        )
+    if new_meta.num_row_groups != old_meta.num_row_groups:
+        raise RewriteVerificationError(
+            f"row groups {new_meta.num_row_groups} != original {old_meta.num_row_groups}"
+        )
+    old_schema, new_schema = original.schema_arrow, rewritten.schema_arrow
+    if len(new_schema) != len(old_schema) + 1:
+        raise RewriteVerificationError("rewritten schema is not the original plus one column")
+    last = new_schema.field(len(new_schema) - 1)
+    if last.name != GEOMETRY_COLUMN or last.type != pa.binary():
+        raise RewriteVerificationError(f"last column is {last.name}: {last.type}, not geometry")
+    for i, old_field in enumerate(old_schema):
+        if not new_schema.field(i).equals(old_field, check_metadata=True):
+            raise RewriteVerificationError(f"field {old_field.name} changed")
+    if GEO_METADATA_KEY not in (new_meta.metadata or {}):
+        raise RewriteVerificationError("rewritten file has no geo key")
+    old_kv = {k: v for k, v in (old_meta.metadata or {}).items() if k != ARROW_SCHEMA_KEY}
+    new_kv = {
+        k: v
+        for k, v in (new_meta.metadata or {}).items()
+        if k not in (ARROW_SCHEMA_KEY, GEO_METADATA_KEY)
+    }
+    if old_kv != new_kv:
+        raise RewriteVerificationError("file key-value metadata other than geo changed")
+    for rg in range(old_meta.num_row_groups):
+        old_rg = original.read_row_group(rg)
+        new_rg = rewritten.read_row_group(rg)
+        if new_rg.num_rows != old_rg.num_rows:
+            raise RewriteVerificationError(f"row group {rg} row count changed")
+        for name in old_schema.names:
+            if not _columns_identical(old_rg.column(name), new_rg.column(name)):
+                raise RewriteVerificationError(f"row group {rg} column {name} differs")
+
+
+def rewrite_as_geoparquet(data: bytes, table_name: str) -> RewrittenFile:
+    """Rewrite one parquet file from itself as GeoParquet and verify it.
+
+    Streams row groups, keeps row-group boundaries and row order, writes
+    with compaction's settings, appends `geometry` last and adds `geo`.
+    Raises RewriteVerificationError if the result is not the original plus
+    exactly one column.
+    """
+    spec = GEOMETRY_SPECS[table_name]
+    original = pq.ParquetFile(io.BytesIO(data))
+    old_kv = original.metadata.metadata or {}
+    schema = original.schema_arrow.append(pa.field(GEOMETRY_COLUMN, pa.binary()))
+    # Carry every key-value pair except ARROW:schema, which the writer
+    # regenerates to describe the new column.
+    schema = schema.with_metadata({k: v for k, v in old_kv.items() if k != ARROW_SCHEMA_KEY})
+
+    stats = GeometryStats()
+    out = io.BytesIO()
+    with pq.ParquetWriter(out, schema, **parquet_writer_kwargs(schema)) as writer:
+        for rg in range(original.metadata.num_row_groups):
+            group = original.read_row_group(rg)
+            group, group_stats = with_geometry(group, spec)
+            stats.merge(group_stats)
+            writer.write_table(group, row_group_size=max(group.num_rows, 1))
+        writer.add_key_value_metadata({GEO_METADATA_KEY.decode(): geo_metadata_json(spec, stats)})
+    rewritten = out.getvalue()
+    verify_rewrite(original, pq.ParquetFile(io.BytesIO(rewritten)))
+    return RewrittenFile(rewritten, stats)

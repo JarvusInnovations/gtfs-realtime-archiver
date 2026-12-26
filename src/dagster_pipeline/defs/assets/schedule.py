@@ -5,9 +5,8 @@ Two assets:
 - gtfs_schedule_ingest: partitioned by schedule URL, writes new versions as exploded parquet
 
 stops.parquet and shapes.parquet are written as GeoParquet with the object
-stamp (specs/behaviors/geoparquet.md § Schedule tables), by the same rewrite
-the history patch applies to existing versions, so a newly ingested file and
-a patched one are the same bytes.
+stamp (specs/behaviors/geoparquet.md § Schedule tables), by rewriting
+gtfs-digester's file from itself (rewrite_as_geoparquet).
 """
 
 import hashlib
@@ -30,6 +29,7 @@ from dagster_pipeline.defs.assets.compaction import (
 from dagster_pipeline.defs.assets.geoparquet import (
     SCHEDULE_TABLES,
     TableGeometryStats,
+    rewrite_as_geoparquet,
     stamp_metadata,
 )
 from dagster_pipeline.defs.resources import GCSResource, SecretManagerResource
@@ -112,14 +112,10 @@ def write_schedule_version(
     gtfs-digester explodes the archive into a local directory; each file is
     then uploaded, metadata.json (the commit marker) last, as the digester
     orders its own writes. stops.parquet and shapes.parquet are first
-    rewritten as GeoParquet by patch_parquet_bytes (geometry appended,
+    rewritten as GeoParquet by rewrite_as_geoparquet (geometry appended,
     `geo` key, every other column verified unchanged) and carry the stamp
     in the same upload. Every other file is uploaded as the digester wrote it.
     """
-    # Imported here: the patch module imports from defs.assets, whose package
-    # imports this module.
-    from dagster_pipeline.geoparquet_patch import patch_parquet_bytes
-
     geometry = TableGeometryStats()
     prefix = f"schedules/base64url={b64}/_feed_digest={archive.fingerprint.root_hash}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -137,9 +133,9 @@ def write_schedule_version(
             blob = bucket.blob(f"{prefix}/{filename}")
             table_name = SCHEDULE_TABLES.get(filename.removesuffix(".parquet"))
             if table_name is not None and filename.endswith(".parquet"):
-                patched = patch_parquet_bytes(data, table_name)
-                data = patched.data
-                geometry.add(table_name, patched.stats)
+                rewritten = rewrite_as_geoparquet(data, table_name)
+                data = rewritten.data
+                geometry.add(table_name, rewritten.stats)
                 # The stamp rides the same upload as the content
                 # (specs/behaviors/geoparquet.md § Tracking progress).
                 blob.metadata = stamp_metadata()
