@@ -38,6 +38,15 @@ resource "google_artifact_registry_repository_iam_member" "geoparquet_patch_read
   member     = "serviceAccount:${google_service_account.geoparquet_patch.email}"
 }
 
+# Let the GitHub Actions deployer create and update the job as this service
+# account, the same grant the Dagster service accounts get in dagster_iam.tf.
+# Without it the job's creation is refused (iam.serviceaccounts.actAs).
+resource "google_service_account_iam_member" "github_actions_can_use_geoparquet_patch" {
+  service_account_id = google_service_account.geoparquet_patch.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.github_actions.email}"
+}
+
 resource "google_cloud_run_v2_job" "geoparquet_patch" {
   name                = "geoparquet-patch"
   location            = var.region # us-central1, where the parquet bucket lives
@@ -89,4 +98,6 @@ resource "google_cloud_run_v2_job" "geoparquet_patch" {
     google_storage_bucket_iam_member.geoparquet_patch_parquet,
     google_artifact_registry_repository_iam_member.geoparquet_patch_reader,
   ]
+
+  depends_on = [google_service_account_iam_member.github_actions_can_use_geoparquet_patch]
 }
