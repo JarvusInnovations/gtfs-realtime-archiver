@@ -58,6 +58,14 @@ after release); `tofu apply`; a bbox covering column (the spec says why).
 
 ## Approach
 
+Decisions (recorded after the merge): [0005 WKB](../specs/decisions/0005-geometry-encoded-as-wkb.md),
+[0006 no bbox covering](../specs/decisions/0006-no-bbox-covering-column.md),
+[0007 patch from parquet](../specs/decisions/0007-patch-history-from-parquet.md),
+[0008 stamp as progress](../specs/decisions/0008-object-stamp-is-the-progress-record.md),
+[0009 Cloud Run job](../specs/decisions/0009-patch-as-a-sharded-cloud-run-job.md),
+[0010 newest first, object shards](../specs/decisions/0010-patch-newest-first-with-object-shards.md),
+[0011 no dictionary on geometry](../specs/decisions/0011-geometry-without-dictionary-encoding.md).
+
 - `defs/assets/geoparquet.py` holds everything both writers share: point and
   LineString WKB, the polyline decoder, the valid-position rule, per-table
   `GeometryStats` (absent vs invalid nulls, running bbox), the `geo` JSON,

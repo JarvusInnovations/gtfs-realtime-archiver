@@ -58,6 +58,9 @@ nullable everywhere).
 
 ## Approach
 
+Decisions (recorded after the merge): [0001 active periods as JSON](../specs/decisions/0001-active-periods-as-a-json-column.md),
+[0002 license_plate in both tables](../specs/decisions/0002-license-plate-null-in-both-tables.md).
+
 1. `schemas.py`: append nullable fields to the three schemas (types mirror
    existing conventions: enums int32, epoch times int64/uint64, text string).
 2. `compaction.py` extractors: populate the new keys, reusing the existing
