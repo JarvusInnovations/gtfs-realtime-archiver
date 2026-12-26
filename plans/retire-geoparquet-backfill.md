@@ -1,10 +1,11 @@
 ---
-status: in-progress
+status: done
 depends: [geoparquet, geoparquet-schedules]
 specs:
   - specs/behaviors/geoparquet.md
   - specs/behaviors/published-artifacts.md
 issues: []
+pr: 129
 ---
 
 # Plan: Retire the GeoParquet backfill
@@ -77,22 +78,22 @@ stay as written: they are the record of what was built.
 
 ## Validation
 
-- [ ] No reference to `geoparquet_patch`, `geoparquet-patch`, the patch job or
+- [x] No reference to `geoparquet_patch`, `geoparquet-patch`, the patch job or
       the mixed state remains in `src/`, `tests/`, `tf/`, `specs/`, README or
       `.claude/CLAUDE.md` (the frozen plans excepted)
-- [ ] Schedule ingest still writes `stops.parquet`/`shapes.parquet` as
+- [x] Schedule ingest still writes `stops.parquet`/`shapes.parquet` as
       verified GeoParquet with the stamp, byte-identical to
       `rewrite_as_geoparquet` of the digester's file
-- [ ] The rewrite's verification tests (every column bit-identical, NaN
+- [x] The rewrite's verification tests (every column bit-identical, NaN
       bitwise, a changed value refused, schedule text coordinates) still pass
       against the moved function
-- [ ] `geoparquet_status` reports per-table coverage from one listing per
+- [x] `geoparquet_status` reports per-table coverage from one listing per
       table, with `--json` and `--anonymous`, and imports nothing removed
-- [ ] `geoparquet_complete` fails on any unstamped spatial file, passes when
+- [x] `geoparquet_complete` fails on any unstamped spatial file, passes when
       all are stamped, and carries no mixed-state metadata
-- [ ] `tofu validate` passes on `tf/` without the job file (no backend, no
+- [x] `tofu validate` passes on `tf/` without the job file (no backend, no
       live state)
-- [ ] Checks green: ruff, ruff format, mypy strict, `dg check defs`, pytest
+- [x] Checks green: ruff, ruff format, mypy strict, `dg check defs`, pytest
 
 ## Risks / unknowns
 
@@ -104,4 +105,36 @@ stay as written: they are the record of what was built.
 
 ## Notes
 
+**No compaction guard was left to remove.** The guard-like rule in the
+compaction path, the "deferral" or ordering rule, was added and removed inside
+PR #122, before any release. Its spec text read: "Re-materializing an old date
+whose feed-table still has a newer unstamped file therefore writes plain
+Parquet (no geometry, no geo, no stamp) and leaves the file to the history
+patch, which patches newest first." Its code called
+`newer_unstamped_dates(...)` per spatial table and wrote that table without
+`geometry` when the call returned any dates. Commit a9be27d ("always write
+GeoParquet; report mixed feeds as info") removed it in favor of accepting the
+mixed state. So v0.13.0 onward already had compaction always writing
+GeoParquet. What was still in code for the backfill was the mixed feed-table
+tracking that replaced the rule. This plan removes that tracking.
+
+**Guard-like mechanisms the spec described, and what happened to each:**
+- *Mixed feed-table count* (coverage, `status`, check metadata): removed. It
+  described a state only the backfill could create.
+- *`geoparquet_complete` check*: kept, with the failure text pointing at a
+  writer regression. It verifies an ongoing property.
+- *Generation preconditions, pinned reads, skip-if-stamped, stamp-in-place*:
+  removed with the patch command, which was their only user.
+- *Rewrite verification*: kept and moved. Schedule ingest relies on it.
+
+**Status kept, under a new module name** (`geoparquet_status`), because the
+old module's name and its other commands are gone. It no longer prints the
+`mixed` column, and its JSON drops `mixed_feed_tables`.
+
+`tofu validate` was run with `-backend=false` and a scratch `TF_DATA_DIR`, so
+no state was read and the repo's `.terraform/` was not touched.
+
 ## Follow-ups
+
+- Tracked as: the next release's deploy (`tofu apply`) destroys the
+  `geoparquet-patch` job, its service account and three IAM bindings (Risks).
