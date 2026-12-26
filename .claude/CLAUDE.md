@@ -32,33 +32,55 @@ background and rationale only — it is not normative.
   - Contract surfaces (`specs/behaviors/published-artifacts.md`) evolve
     additively only; check known consumers before any breaking change
 
-- **DESIGN.md**: Background and rationale only (NOT normative)
-  - Add rationale/history when a significant decision is made
+- **specs/decisions/**: Decision records (options weighed, why one won)
+  - Written while the options are being weighed, frozen once accepted
+  - A changed mind is a new record that supersedes the old one
+
+- **DESIGN.md**: Background and history only (NOT normative)
+  - The reasoning behind a choice between options goes in a decision record
+    in specs/decisions/, not here
   - Never add normative "what must be true" content here — that goes in specs/
 
 **Rule**: If a commit changes functionality, structure, or configuration, update relevant documentation in the same commit.
 
 ## Spec-driven development (specops)
 
-This project uses spec-driven development via the **specops** skill (vendored at
-`.agents/skills/specops/`), which carries the full methodology — invoke it (it
-triggers on "spec", "plan", starting a feature, etc.) before planning or building.
+This project uses spec-driven development. `specs/` is the source of truth for what
+*should be true*; `plans/` is the work-in-flight DAG that bridges specs to merged code;
+`specs/decisions/` holds the decision records, the options weighed behind a rule.
+The **specops** skill (vendored at `.agents/skills/specops/`) carries the full
+methodology — invoke it (the skill triggers on "spec", "plan", starting a feature,
+etc.) before writing specs, planning, or building.
 
-- **`plans/` is the planning system — not your built-in plan mode.** Every chunk of
-  work lands as a file in `plans/` that freezes to `done` as the durable record of
-  what got built. Don't let an ephemeral plan substitute for it, and don't skip it
-  for "small" changes.
-- **Specs lead.** `specs/` is the source of truth for what *should be true*. Before
-  changing behavior, change the spec; bring code into conformance after. Spec↔code
-  drift is a bug, not debt. Specs merge implemented-or-planned; a spec still being
-  designed rides a draft planning PR, not the main branch. DESIGN.md is background/
-  rationale only.
+- **Specs lead.** Before changing behavior, change the spec; bring code into conformance
+  after. Spec↔code drift is a bug, not debt. Specs merge implemented-or-planned; a spec
+  still being designed rides a draft planning PR, not the main branch.
+- **Never a spec-only PR.** Open the branch and PR for the *feature*, start it with the
+  `docs(specs):` commits and the plan (draft PR is fine), add the implementation on the same
+  branch, and merge only when the plan is complete.
+- **Write down the options you weigh.** When planning weighs real alternatives, draft a
+  decision record in `specs/decisions/` during that conversation, before the spec change,
+  and have the human review it. It holds the reasoning and the rejected options; the spec
+  holds the rule. Read a rule's linked record before proposing to change the rule. No
+  real alternative, no record.
+- **`plans/` is the planning system — not your built-in plan mode.** Every chunk of work
+  lands as a file in `plans/` that freezes to `done` as the durable record of what got
+  built. One feature branch carries decision record → spec → plan → code → closeout and merges with the plan
+  complete; the issue tracker, not `plans/`, is the backlog. Don't let an ephemeral plan
+  substitute for a plan file, and don't skip it for "small" changes. (Classic trap: an
+  ad-hoc plan of "write spec X, then build it" that ends with neither a reviewed spec nor a
+  plan file — split those into the two real artifacts.)
+- **When to author a plan depends on intent:** mapping out a batch of specs → finish the
+  batch first, then propose a *set* of plans; speccing one bounded feature in a mature
+  project → draft the spec change and its plan in tandem; intent unclear → ask. The skill
+  details each mode.
 - **A spec change ripples to its plans.** After editing a spec, review the plans that
   implement it (`grep -l '<spec-path>' plans/*.md`) and offer to update them.
 
-Query the plan DAG: `.agents/skills/specops/scripts/specops next` (what to work on
-next) and `.agents/skills/specops/scripts/specops dag` (graph). Run
-`/audit-spec-drift` to compare specs against the implementation.
+Query the DAG: `.agents/skills/specops/scripts/specops next` (what to work on next) and
+`.agents/skills/specops/scripts/specops dag` (graph); list and check decision records
+with `.agents/skills/specops/scripts/specops decisions`. Run `/audit-spec-drift` to
+compare specs against the implementation.
 
 ## Repository Layout
 
@@ -72,6 +94,7 @@ gtfs-realtime-archiver/
 │   └── skills/             # dagster-api (live pipeline access), release, specops
 ├── .dagster_home/          # Dagster configuration
 ├── specs/                  # Normative specs (SpecOps): architecture, behaviors, principles
+│   └── decisions/          # Decision records: options weighed behind a rule (NNNN-slug.md)
 ├── plans/                  # SpecOps plan protocol: work-in-flight tracking (see plans/README.md)
 ├── dashboards/             # Temporary local analysis dashboards (not deployed, outside CI lint/type paths)
 │   └── proto-parquet-reconciliation/  # Evidence dashboard: raw .pb counts vs parquet rows
