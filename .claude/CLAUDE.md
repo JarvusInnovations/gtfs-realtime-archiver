@@ -205,6 +205,8 @@ This project uses **Conventional Commits** with components:
 - `site` - Static site (gtfsrt.io)
 - `dashboards` - Temporary analysis dashboards
 - `claude` - AI assistant documentation
+- `specs` - Specs and decision records (`docs(specs):`)
+- `plans` - Plan files (`docs(plans):`, `chore(plans):`)
 
 **Format**: `type(component): description`
 
