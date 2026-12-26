@@ -1,10 +1,11 @@
 ---
-status: in-progress
+status: done
 depends: [geoparquet]
 specs:
   - specs/behaviors/geoparquet.md
   - specs/behaviors/published-artifacts.md
 issues: []
+pr: 127
 ---
 
 # Plan: GeoParquet for the schedule stops and shapes files
@@ -73,30 +74,30 @@ schema.
 
 ## Validation
 
-- [ ] String coordinates parse (decimal, signed, exponent, surrounding
+- [x] String coordinates parse (decimal, signed, exponent, surrounding
       blanks); null, blank and missing-column coordinates are absent;
       unparseable text is invalid; a stop with no location gets a null geometry
-- [ ] Schedule shapes rows keep their order and count, one Point per row
-- [ ] Non-spatial schedule tables (and `metadata.json`) are untouched by
+- [x] Schedule shapes rows keep their order and count, one Point per row
+- [x] Non-spatial schedule tables (and `metadata.json`) are untouched by
       ingest and by the patch
-- [ ] Ingest's `stops.parquet`/`shapes.parquet` carry `geometry`, `geo` and
+- [x] Ingest's `stops.parquet`/`shapes.parquet` carry `geometry`, `geo` and
       the stamp in the same upload, byte-identical to the patch's output from
       the digester's file; `metadata.json` is uploaded last
-- [ ] The patch's verification refuses a schedule file whose other columns
+- [x] The patch's verification refuses a schedule file whose other columns
       would change, and the object is left untouched
-- [ ] `dry-run` and `status` count the two schedule tables; a stamped file is
+- [x] `dry-run` and `status` count the two schedule tables; a stamped file is
       skipped from the listing alone (idempotent rerun)
-- [ ] The 32-task hash sharding covers the schedule files; default `--table`
+- [x] The 32-task hash sharding covers the schedule files; default `--table`
       set includes them; the job definition needs no change
-- [ ] Coverage metadata and `geoparquet_complete` count the schedule tables
+- [x] Coverage metadata and `geoparquet_complete` count the schedule tables
       (mixed by digest, no dates); `inventory.json` and `schedules.json`
       shapes unchanged
-- [ ] One real schedule version patched locally and verified with DuckDB
+- [x] One real schedule version patched locally and verified with DuckDB
       spatial: `typeof(geometry)` is a geometry, `geo` key with bbox, row
       counts match, every original column equal to the source
-- [ ] Real read-only `dry-run` and `status` against the public bucket report
+- [x] Real read-only `dry-run` and `status` against the public bucket report
       the schedule counts and bytes
-- [ ] CI green: ruff, ruff format, mypy strict, `dg check defs`, pytest
+- [x] CI green: ruff, ruff format, mypy strict, `dg check defs`, pytest
 
 ## Risks / unknowns
 
@@ -110,4 +111,78 @@ schema.
 
 ## Notes
 
+**Real files, surveyed read-only** (anonymous footer reads of every listed
+file, 2026-12-26): 870 `stops.parquet` and 869 `shapes.parquet`. Every one has
+its coordinate columns, all as `string`, one row group, and only the
+`ARROW:schema` key. None has `geometry` yet and none is stamped. One version
+has no `shapes.parquet`, and one version directory holds only `metadata.json`.
+The files are spread across Standard, Nearline and Coldline. The largest
+`shapes.parquet` has 987,992 rows.
+
+**Measured on one real version** (the one with the largest `shapes.parquet`),
+patched locally with `patch_parquet_bytes`, full verification included:
+
+| File | Rows | Before | After | Change | Null geometry | Local time |
+| --- | --- | --- | --- | --- | --- | --- |
+| `stops.parquet` | 13,776 | 446,556 B | 557,623 B | +24.9% | 0 | 1.0 s |
+| `shapes.parquet` | 987,992 | 6,392,924 B | 9,010,860 B | +41.0% | 0 | 14.9 s |
+
+Peak memory was 0.55 GB. Recompressing at zstd 9 alone gives 404,335 B and
+5,678,957 B. The geometry column is 152,947 B and 3,331,567 B compressed.
+DuckDB 1.5.5 with `spatial` read both as `GEOMETRY('OGC:CRS84')`. The `geo` key
+carried `["Point"]` and a bbox. Row counts matched. A row-by-row
+`IS DISTINCT FROM` over every original column found 0 differing rows, and
+`ST_Equals(geometry, ST_Point(TRY_CAST(lon), TRY_CAST(lat)))` held on every row.
+
+**The real bucket, read-only, at the anonymous `status` and `dry-run`
+(2026-12-26).** `status`: `schedule_stops` 870 total, 0 stamped, 31 feeds,
+0 mixed; `schedule_shapes` 869, 0 stamped, 31 feeds, 0 mixed. All realtime
+files are already stamped (5,461 / 200 / 216). `dry-run --table schedule_stops
+--table schedule_shapes`: 1,739 seen, 1,739 would patch, 0 would stamp, 0
+failed, 731,674,863 bytes (49.8 MB stops, 681.9 MB shapes). Over 32 shards the
+real names give 48 to 67 files per task (9.4 to 37.9 MB).
+
+**Decisions.**
+- *Absent vs invalid for text*: null, blank (GTFS omits a value as an empty
+  field, which gtfs-digester keeps as `""`) and a missing column are absent.
+  Non-number text becomes NaN, so the existing valid-position rule counts it
+  invalid. The number grammar is a strict decimal with optional exponent,
+  ASCII digits only. That is narrower than Python `float()`, which also takes
+  `1_0`, `inf` and `nan`.
+- *Mixed by digest*: a glob over a feed's versions lists them by digest, so the
+  existing "earlier stamped, later not" rule uses the digest as the order key.
+  The patch works schedule files in descending name order so the first-listed
+  version changes last. Schedule tables report no unstamped date span.
+- *Date bounds leave schedule files out*, so a one-week realtime canary never
+  touches the schedule area.
+- *Ingest reuses the patch's rewrite* instead of writing GeoParquet itself, so
+  new and patched schedule files are the same bytes and verification runs on
+  every new version. The rewrite lives in `geoparquet_patch.py`, which imports
+  from `defs.assets`, so `schedule.py` imports it inside the function to avoid
+  a cycle.
+- *Content types are fixed, not guessed*: CI's MIME table maps `.parquet` to
+  `application/vnd.apache.parquet` and the dev host's maps it to nothing. The
+  uploads use the types the existing objects carry (`application/octet-stream`;
+  `application/json` for `metadata.json`).
+- *`dry-run --anonymous`* was added so the real dry-run could be run read-only
+  without credentials. `patch` does not take it.
+
+**Run commands** (operator, after release and deploy; none run here):
+
+```bash
+gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 \
+  --args "patch,--table,schedule_stops,--table,schedule_shapes"
+uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous
+```
+
+Plain `--args patch` would do the same, since every realtime file is already
+stamped and is skipped from the listing.
+
 ## Follow-ups
+
+- Tracked as: the operator patch run over the schedule files (commands in
+  Notes), then `status` at 0 remaining and `geoparquet_complete` green. Needs
+  the release deployed first.
+- Tracked as: confirm how the BigQuery schedule external tables
+  (`gtfs_schedule.stops`, `gtfs_schedule.shapes`, autodetected) present
+  `geometry` after the patch (Risks).
