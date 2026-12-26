@@ -47,8 +47,9 @@ Out of scope:
 - Specs for behavior still under active investigation (#91/#92 reconciliation
   hardening, #101 extensions) — those follow the spec-first flow as that work
   lands
-- `specops hook install` (optional pathway step 6) — left to a separate
-  decision since it touches every contributor session
+- `specops setup hooks` (optional pathway step 6; `hook install` before
+  specops v2.0.0) — left to a separate decision since it touches every
+  contributor session
 
 ## Implements
 
@@ -139,7 +140,7 @@ Out of scope:
   and inline load-bearing-contract comments at producing code sites; the
   contracts document itself lands here as
   `specs/behaviors/published-artifacts.md`.
-- Tracked as: optional `specops hook install` (pathway step 6, SessionStart
+- Tracked as: optional `specops setup hooks` (pathway step 6, SessionStart
   plans dashboard) left to a team decision — it touches every contributor
   session.
 - Tracked as: behavior specs for in-flight investigation areas (#91/#92
