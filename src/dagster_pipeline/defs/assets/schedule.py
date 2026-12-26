@@ -3,21 +3,35 @@
 Two assets:
 - gtfs_schedule_check: daily unpartitioned check for new feed versions
 - gtfs_schedule_ingest: partitioned by schedule URL, writes new versions as exploded parquet
+
+stops.parquet and shapes.parquet are written as GeoParquet with the object
+stamp (specs/behaviors/geoparquet.md § Schedule tables), by the same rewrite
+the history patch applies to existing versions, so a newly ingested file and
+a patched one are the same bytes.
 """
 
 import hashlib
+import io
+import mimetypes
+import tempfile
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import dagster as dg
 import requests
 import yaml
-from gtfs_digester import GTFSArchive, version_exists, write_exploded
+from gtfs_digester import FeedMetadata, GTFSArchive, version_exists, write_exploded
 
 from dagster_pipeline.defs.assets.compaction import (
     encode_base64url,
     partition_key_to_url,
     url_to_partition_key,
+)
+from dagster_pipeline.defs.assets.geoparquet import (
+    SCHEDULE_TABLES,
+    TableGeometryStats,
+    stamp_metadata,
 )
 from dagster_pipeline.defs.resources import GCSResource, SecretManagerResource
 from gtfs_rt_archiver.config import flatten_agencies
@@ -81,6 +95,58 @@ def _download_schedule(url: str, auth: AuthConfig | None, timeout: int = 60) -> 
     resp = requests.get(url, headers=headers, params=params, timeout=timeout)
     resp.raise_for_status()
     return bytes(resp.content)
+
+
+COMMIT_MARKER = "metadata.json"
+
+
+def write_schedule_version(
+    archive: GTFSArchive,
+    bucket: Any,
+    b64: str,
+    schedule_url: str,
+    date_retrieved: str,
+    source_sha256: str,
+) -> tuple[FeedMetadata, TableGeometryStats]:
+    """Write one schedule version to `schedules/base64url={b64}/_feed_digest={fp}/`.
+
+    gtfs-digester explodes the archive into a local directory; each file is
+    then uploaded, metadata.json (the commit marker) last, as the digester
+    orders its own writes. stops.parquet and shapes.parquet are first
+    rewritten as GeoParquet by patch_parquet_bytes (geometry appended,
+    `geo` key, every other column verified unchanged) and carry the stamp
+    in the same upload. Every other file is uploaded as the digester wrote it.
+    """
+    # Imported here: the patch module imports from defs.assets, whose package
+    # imports this module.
+    from dagster_pipeline.geoparquet_patch import patch_parquet_bytes
+
+    geometry = TableGeometryStats()
+    prefix = f"schedules/base64url={b64}/_feed_digest={archive.fingerprint.root_hash}"
+    with tempfile.TemporaryDirectory() as tmp:
+        metadata = write_exploded(
+            archive,
+            base_path=tmp,
+            schedule_url=schedule_url,
+            date_retrieved=date_retrieved,
+            source_sha256=source_sha256,
+        )
+        version_dir = Path(tmp) / f"_feed_digest={archive.fingerprint.root_hash}"
+        files = sorted(p.name for p in version_dir.iterdir() if p.name != COMMIT_MARKER)
+        for filename in [*files, COMMIT_MARKER]:
+            data = (version_dir / filename).read_bytes()
+            blob = bucket.blob(f"{prefix}/{filename}")
+            table_name = SCHEDULE_TABLES.get(filename.removesuffix(".parquet"))
+            if table_name is not None and filename.endswith(".parquet"):
+                patched = patch_parquet_bytes(data, table_name)
+                data = patched.data
+                geometry.add(table_name, patched.stats)
+                # The stamp rides the same upload as the content
+                # (specs/behaviors/geoparquet.md § Tracking progress).
+                blob.metadata = stamp_metadata()
+            content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            blob.upload_from_file(io.BytesIO(data), content_type=content_type)
+    return metadata, geometry
 
 
 def _load_agencies_config(secret_manager: SecretManagerResource) -> AgenciesFileConfig:
@@ -225,9 +291,10 @@ def gtfs_schedule_ingest(
     # Write exploded parquet
     context.log.info(f"Writing: {base_path}/_feed_digest={fp[:24]}...")
 
-    metadata = write_exploded(
+    metadata, geometry = write_schedule_version(
         archive,
-        base_path=base_path,
+        gcs.get_client().bucket(gcs.parquet_bucket),
+        b64,
         schedule_url=schedule_url,
         date_retrieved=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         source_sha256=source_sha256,
@@ -255,5 +322,6 @@ def gtfs_schedule_ingest(
             "files": len(archive.filenames),
             "feed_start_date": metadata.feed_start_date or "",
             "feed_end_date": metadata.feed_end_date or "",
+            "geometry": dg.MetadataValue.json(geometry.as_metadata()),
         },
     )
