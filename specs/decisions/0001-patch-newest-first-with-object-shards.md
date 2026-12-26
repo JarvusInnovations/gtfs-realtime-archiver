@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-25
 supersedes: []
 superseded_by:
@@ -7,7 +7,7 @@ governs:
   - specs/behaviors/geoparquet.md
 ---
 
-# 0010: Patch newest first in object shards, and accept mixed state during the run
+# 0001: Patch newest first in object shards, and accept mixed state during the run
 
 Decided by the project owner. This record was written after the fact, on
 2026-12-25, from `specs/behaviors/geoparquet.md`, `plans/geoparquet.md` and
@@ -72,8 +72,3 @@ Consequences:
   reads with a plain glob is moving to `union_by_name`.
 - `status` and the daily check count mixed feed-tables as information; the
   count is 0 once every file is stamped.
-
-## Revisit if
-
-- A future bulk rewrite must run while a consumer that cannot use
-  `union_by_name` or named columns depends on plain glob reads.
