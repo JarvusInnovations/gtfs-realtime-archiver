@@ -94,11 +94,11 @@ FROM read_parquet('http://parquet.gtfsrt.io/vehicle_positions/date=2026-12-23/ba
 
 GeoPandas (`geopandas.read_parquet`) and QGIS/GDAL open the files as spatial
 data too. In BigQuery the column is `BYTES`; `ST_GEOGFROMWKB(geometry)` gives a
-`GEOGRAPHY`. Files written before this change gain the column when the one-off
-patch job rewrites them; until then, read across days with `union_by_name`.
-In the schedule area, each version's `stops.parquet` and `shapes.parquet` are
-GeoParquet too: a Point per row from `stop_lon`/`stop_lat` or
-`shape_pt_lon`/`shape_pt_lat` (a `shapes.txt` row is one point of a shape).
+`GEOGRAPHY`. Every file has the column, including the ones written before
+GeoParquet was introduced, which a one-off backfill converted. In the schedule
+area, each version's `stops.parquet` and `shapes.parquet` are GeoParquet too:
+a Point per row from `stop_lon`/`stop_lat` or `shape_pt_lon`/`shape_pt_lat` (a
+`shapes.txt` row is one point of a shape).
 See [specs/behaviors/geoparquet.md](specs/behaviors/geoparquet.md).
 
 ## Developer Quickstart
@@ -358,50 +358,17 @@ uv run dg launch --assets vehicle_positions_parquet --partition "2026-01-01|gtfs
 
 Partition keys are `date|feed`, where `feed` is the scheme-stripped feed URL (`~` prefix for `http`); the feed dimension is dynamic, so the key must already be registered.
 
-### GeoParquet history patch
+### GeoParquet status
 
-A one-off patch rewrites existing `vehicle_positions`, `stops` and `shapes`
-files, and the schedule `stops.parquet` and `shapes.parquet` files (tables
-`schedule_stops` and `schedule_shapes`), as GeoParquet from their own columns, verifies every original column is
-unchanged, and replaces each object only if it has not changed since it was
-read. It runs as one Cloud Run job, `geoparquet-patch` (`tf/geoparquet_patch.tf`),
-with many tasks; each task takes a stable hash shard of the objects, so tasks
-never collide and any task can be rerun, and works its objects newest date
-first, so the oldest files change last. It is not a Dagster job. Release and
-deploy the compaction change first, then run the patch. While it runs, a plain
-glob read without `union_by_name` can fail on a feed whose older date is
-patched before a newer one; read across dates with `union_by_name`. Commands are
-`status`, `dry-run` (the job's default) and `patch`:
+Every GeoParquet object carries the custom metadata `geoparquet: 1.1.0`, set
+in the same upload as the file. Count it per table any time, read-only:
 
 ```bash
-# Canary: one feed, one week, one task
-gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 1 \
-  --args "patch,--table,vehicle_positions,--feed-url,<feed url>,--start-date,2026-12-14,--end-date,2026-12-20"
-
-# Full run: 32 tasks, each taking 1/32 of the objects
-gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 --args patch
-
-# Only the schedule files (all 32 tasks; schedule files have no date, so a date bound leaves them out)
-gcloud run jobs execute geoparquet-patch --region us-central1 --tasks 32 \
-  --args "patch,--table,schedule_stops,--table,schedule_shapes"
-
-# By hand, one shard (CLOUD_RUN_TASK_INDEX/COUNT are read when --shard is absent)
-uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --shard 0/32
-
-# Read-only from anywhere: dry-run and status take --anonymous
-uv run python -m dagster_pipeline.geoparquet_patch dry-run --bucket parquet.gtfsrt.io --anonymous \
-  --table schedule_stops --table schedule_shapes
+uv run python -m dagster_pipeline.geoparquet_status --bucket parquet.gtfsrt.io --anonymous [--json]
 ```
 
-Progress lives in the bucket: every GeoParquet object carries the custom
-metadata `geoparquet: 1.1.0`. Check it any time, read-only:
-
-```bash
-uv run python -m dagster_pipeline.geoparquet_patch status --bucket parquet.gtfsrt.io --anonymous [--json]
-```
-
-The `geoparquet_complete` asset check on `bucket_inventory` stays red until
-every spatial file is stamped.
+The `geoparquet_complete` asset check on `bucket_inventory` counts the same
+thing daily and goes red if any spatial file lacks the stamp.
 
 ### Environment
 

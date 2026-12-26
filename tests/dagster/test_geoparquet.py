@@ -430,21 +430,17 @@ def test_spatial_object_names() -> None:
     b64 = "aHR0cHM6Ly9leGFtcGxlLmNvbS9ndGZzLnppcA"
     digest = "v1:" + "0" * 64
     base = f"schedules/base64url={b64}/_feed_digest={digest}"
-    assert spatial_object(f"{base}/stops.parquet") == SpatialObject(
-        "schedule_stops", b64, None, digest
-    )
-    assert spatial_object(f"{base}/shapes.parquet") == SpatialObject(
-        "schedule_shapes", b64, None, digest
-    )
+    assert spatial_object(f"{base}/stops.parquet") == SpatialObject("schedule_stops", b64, None)
+    assert spatial_object(f"{base}/shapes.parquet") == SpatialObject("schedule_shapes", b64, None)
     for not_spatial in ("routes.parquet", "stop_times.parquet", "metadata.json"):
         assert spatial_object(f"{base}/{not_spatial}") is None
     assert spatial_object("stops/date=2026-08-06/base64url=abc/data.parquet") == SpatialObject(
-        "stops", "abc", "2026-08-06", "2026-08-06"
+        "stops", "abc", "2026-08-06"
     )
     assert spatial_object("trip_updates/date=2026-08-06/base64url=abc/data.parquet") is None
 
 
-def test_schedule_coverage_is_mixed_by_digest_and_has_no_dates() -> None:
+def test_schedule_coverage_counts_versions_and_has_no_dates() -> None:
     coverage = GeoParquetCoverage()
     base = "schedules/base64url=abc/_feed_digest="
     stamp = {STAMP_KEY: STAMP_VALUE}
@@ -454,9 +450,8 @@ def test_schedule_coverage_is_mixed_by_digest_and_has_no_dates() -> None:
     assert coverage.add_object(f"{base}v1:bb/shapes.parquet", stamp)
     assert not coverage.add_object(f"{base}v1:bb/routes.parquet", None)
     stops = coverage.by_table["schedule_stops"]
-    assert (stops.total, stops.stamped, stops.mixed) == (2, 1, 1)  # aa stamped, bb not
+    assert (stops.total, stops.stamped, stops.feed_tables) == (2, 1, 1)  # aa stamped, bb not
     assert stops.oldest_unstamped is None and stops.newest_unstamped is None
-    assert coverage.by_table["schedule_shapes"].mixed == 0  # the unstamped one sorts first
     assert coverage.remaining == 2
     assert coverage.oldest_unstamped is None
 
@@ -506,8 +501,8 @@ def _gtfs_zip() -> bytes:
 def test_schedule_ingest_writes_geoparquet_stops_and_shapes_only() -> None:
     from gtfs_digester import GTFSArchive, write_exploded
 
+    from dagster_pipeline.defs.assets.geoparquet import rewrite_as_geoparquet
     from dagster_pipeline.defs.assets.schedule import write_schedule_version
-    from dagster_pipeline.geoparquet_patch import is_geoparquet, patch_parquet_bytes
 
     archive = GTFSArchive.from_zip(_gtfs_zip())
     bucket = _UploadBucket()
@@ -548,9 +543,10 @@ def test_schedule_ingest_writes_geoparquet_stops_and_shapes_only() -> None:
         data, content_type, meta = uploaded[f"{stem}.parquet"]
         assert meta == {STAMP_KEY: STAMP_VALUE}
         assert content_type == "application/octet-stream"
-        assert is_geoparquet(pq.read_metadata(io.BytesIO(data)))
-        # the same bytes the history patch makes from the digester's file
-        assert data == patch_parquet_bytes(digester[f"{stem}.parquet"], f"schedule_{stem}").data
+        footer = pq.read_metadata(io.BytesIO(data))
+        assert b"geo" in footer.metadata and "geometry" in footer.schema.names
+        # the same bytes as the rewrite of the digester's file
+        assert data == rewrite_as_geoparquet(digester[f"{stem}.parquet"], f"schedule_{stem}").data
     for other in ("agency.parquet", "routes.parquet"):
         data, content_type, meta = uploaded[other]
         assert data == digester[other] and meta is None  # untouched

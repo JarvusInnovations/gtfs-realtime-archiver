@@ -389,9 +389,9 @@ def test_geoparquet_check_fails_while_any_spatial_file_is_unstamped(
         "oldest_unstamped_date": "2026-08-01",
         "newest_unstamped_date": "2026-08-01",
         "feed_tables": 1,
-        "mixed_feed_tables": 0,
     }
-    assert evaluation.metadata["mixed_feed_tables"].value == 0
+    assert "mixed_feed_tables" not in evaluation.metadata
+    assert "writer" in evaluation.description
     assert coverage["stops"]["remaining"] == 0
     assert coverage["shapes"]["remaining"] == 1
     [mat] = result.asset_materializations_for_node("bucket_inventory")
@@ -419,31 +419,6 @@ def test_geoparquet_check_passes_on_empty_parquet_bucket(
 ) -> None:
     result, _ = materialize_inventory(monkeypatch, {}, {})
     assert check_evaluation(result, GEOPARQUET_CHECK).passed
-
-
-def test_geoparquet_check_reports_mixed_feed_tables_as_information(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An older date stamped while a newer date is not (the mixed state,
-    expected while the patch runs) is reported, not a failure of its own:
-    pass/fail is only "every file stamped"."""
-    old = parquet_object("vehicle_positions", HTTPS_URL, date(2026, 8, 1))
-    new = parquet_object("vehicle_positions", HTTPS_URL, DAY)
-    result, _ = materialize_inventory(monkeypatch, {}, {**old, **new}, stamped=[*old])
-    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
-    assert not evaluation.passed  # because one file is unstamped
-    assert evaluation.metadata["unstamped_count"].value == 1
-    assert evaluation.metadata["mixed_feed_tables"].value == 1
-    assert evaluation.metadata["mixed"].value == {
-        "vehicle_positions": [encode_base64url(HTTPS_URL)]
-    }
-    assert "mixed" in evaluation.description
-
-    # all stamped: green, mixed is necessarily 0
-    result, _ = materialize_inventory(monkeypatch, {}, {**old, **new}, stamped=[*old, *new])
-    evaluation = check_evaluation(result, GEOPARQUET_CHECK)
-    assert evaluation.passed
-    assert evaluation.metadata["mixed_feed_tables"].value == 0
 
 
 def schedule_object(stem: str, url: str, digest: str) -> dict[str, int]:
@@ -479,12 +454,9 @@ def test_geoparquet_check_counts_schedule_stops_and_shapes(
         "oldest_unstamped_date": None,
         "newest_unstamped_date": None,
         "feed_tables": 1,
-        # v1:aa (listed first by a glob) stamped while v1:bb is not
-        "mixed_feed_tables": 1,
     }
     assert coverage["schedule_shapes"]["total"] == 1
     assert coverage["schedule_shapes"]["remaining"] == 0
-    assert evaluation.metadata["mixed"].value == {"schedule_stops": [encode_base64url(HTTPS_URL)]}
     # the published inventories keep their shapes
     assert client.buckets[PARQUET].uploads["schedules.json"] == "[]"
 
