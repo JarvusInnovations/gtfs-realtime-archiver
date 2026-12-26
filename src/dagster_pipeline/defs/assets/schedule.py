@@ -12,7 +12,6 @@ a patched one are the same bytes.
 
 import hashlib
 import io
-import mimetypes
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -144,7 +143,10 @@ def write_schedule_version(
                 # The stamp rides the same upload as the content
                 # (specs/behaviors/geoparquet.md § Tracking progress).
                 blob.metadata = stamp_metadata()
-            content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            # Fixed, not guessed: the content types the existing objects carry,
+            # whatever the host's MIME table says about .parquet.
+            json_file = filename.endswith(".json")
+            content_type = "application/json" if json_file else "application/octet-stream"
             blob.upload_from_file(io.BytesIO(data), content_type=content_type)
     return metadata, geometry
 
