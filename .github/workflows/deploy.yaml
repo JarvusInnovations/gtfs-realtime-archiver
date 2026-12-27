@@ -182,6 +182,9 @@ jobs:
 
       - name: Plan deployment
         working-directory: tf
+        env:
+          # JSON list of Cloud Monitoring channel names; unset means no notifications
+          TF_VAR_alert_notification_channel_ids: ${{ vars.ALERT_NOTIFICATION_CHANNEL_IDS || '[]' }}
         run: |
           tofu plan -concise \
             -var="project_id=${{ env.GCP_PROJECT_ID }}" \
