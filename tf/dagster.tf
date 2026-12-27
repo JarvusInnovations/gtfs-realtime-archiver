@@ -77,6 +77,15 @@ module "dagster" {
     }
   }
 
+  # The module's code server gets no startup CPU boost, and its startup probe
+  # fails the deploy when the definitions take over 30s to import. Two CPUs are
+  # what the boost would give a 1 CPU container. CPU is billed only while the
+  # server starts or handles a request.
+  code_server_resources = {
+    cpu    = "2"
+    memory = "1Gi"
+  }
+
   # IAP configuration
   iap_allowed_domain = var.dagster_iap_allowed_domain
   project_number     = data.google_project.current.number
