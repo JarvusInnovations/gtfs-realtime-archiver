@@ -414,10 +414,35 @@ The alert notifies nobody until a channel is set. Either variable works:
 - `alert_notification_channel_ids`: existing Cloud Monitoring channels.
 - `alert_email_address`: creates an email channel. Never commit an address.
 
-Releases run `tofu apply` with only the variables listed in
-`.github/workflows/deploy.yaml`. A channel set only in a local apply is removed
-by the next release, so commit the channel ID as the variable's default or pass
-the variable in that workflow.
+Releases set `alert_notification_channel_ids` from the GitHub Actions variable
+`ALERT_NOTIFICATION_CHANNEL_IDS`, a JSON list. A channel set only in a local
+apply is removed by the next release. `alert_email_address` is not passed by
+releases.
+
+To send the alert to Slack:
+
+1. In the Google Cloud console, open Monitoring > Alerting > Edit notification
+   channels, and add a Slack channel. This needs a Slack workspace owner or
+   admin, who signs in to Slack and clicks Allow. For a private Slack channel,
+   then send `/invite @Google Cloud Monitoring` in it.
+2. Click "Send test notification" and check that the message arrives. Save.
+3. Copy the channel's name:
+
+   ```bash
+   gcloud beta monitoring channels list --project=gtfs-archiver \
+     --filter='type="slack"' --format='value(name)'
+   ```
+
+4. Set the variable, then publish a release:
+
+   ```bash
+   gh variable set ALERT_NOTIFICATION_CHANNEL_IDS \
+     --body '["projects/gtfs-archiver/notificationChannels/ID"]'
+   ```
+
+Google keeps the Slack token, so there is no secret to store here. Slack shares
+one delivery service with several other channel types, so Google recommends
+adding an email or Pub/Sub channel as a backup.
 
 ### Who downloaded how much
 

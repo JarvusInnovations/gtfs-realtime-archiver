@@ -164,3 +164,12 @@ resource "google_project_iam_member" "github_actions_notification_channel_editor
   role    = "roles/monitoring.notificationChannelEditor"
   member  = "serviceAccount:${google_service_account.github_actions.email}"
 }
+
+# Monitoring NotificationChannel Viewer - attach channels created outside OpenTofu
+resource "google_project_iam_member" "github_actions_notification_channel_viewer" {
+  count = length(var.alert_notification_channel_ids) > 0 ? 1 : 0
+
+  project = var.project_id
+  role    = "roles/monitoring.notificationChannelViewer"
+  member  = "serviceAccount:${google_service_account.github_actions.email}"
+}

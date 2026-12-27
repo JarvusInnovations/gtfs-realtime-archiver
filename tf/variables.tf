@@ -201,6 +201,11 @@ variable "alert_notification_channel_ids" {
   description = "Existing Cloud Monitoring notification channels to notify, as projects/PROJECT/notificationChannels/ID"
   type        = list(string)
   default     = []
+
+  validation {
+    condition     = alltrue([for id in var.alert_notification_channel_ids : can(regex("^projects/[^/]+/notificationChannels/[0-9]+$", id))])
+    error_message = "Each alert_notification_channel_ids entry must look like projects/PROJECT/notificationChannels/ID."
+  }
 }
 
 variable "alert_email_address" {
