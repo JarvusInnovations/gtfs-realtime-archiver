@@ -192,6 +192,10 @@ backfill parquet columns while raw is alive
   `download_alert_threshold_gib` within a rolling
   `download_alert_window_hours` (defaults: 500 GiB in 24 hours). The count is
   every byte the bucket sends, internal reads included.
+- The alert notifies the Cloud Monitoring channels that the release deploy is
+  given, and none by default. Channels that need a credential, such as Slack,
+  are created outside OpenTofu, so no credential enters this public repository
+  or the OpenTofu state.
 - Logging and the alert never limit, delay or block a download. Consumers see
   no change.
 
