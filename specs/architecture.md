@@ -78,6 +78,11 @@ agencies.yaml (Secret Manager) ──▶ feeds_metadata ──▶ feeds.parquet 
   triggers `gtfs_schedule_ingest` runs (partitioned by schedule URL, same
   stripped-URL key format) only for URLs whose feed fingerprint is new.
 
+- **Run monitoring**: a run whose Cloud Run execution failed, that has not
+  started 10 minutes after launch, or that is still going after 24 hours is
+  marked failed, so it stops holding a concurrency slot and its backfill can
+  complete. Runs are not resumed or retried.
+
 ## Foundational decisions
 
 - Python ≥3.12, `uv`-managed, mypy strict, async throughout the archiver

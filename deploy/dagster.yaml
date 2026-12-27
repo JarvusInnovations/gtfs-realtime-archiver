@@ -34,6 +34,21 @@ run_coordinator:
   config:
     max_concurrent_runs: 10
 
+# Mark a run failed when its Cloud Run execution failed, or when it never starts
+# or never ends. Without this, a run whose container dies stays "started"
+# forever: it holds one of the slots above, and its backfill never completes.
+# See plans/run-monitoring.md for what this does not catch.
+run_monitoring:
+  enabled: true
+  # From launch to the worker's first event. Covers the launcher's own retries
+  # (up to 300s when Cloud Run is out of quota) and a slow container start.
+  start_timeout_seconds: 600
+  # Same as the launcher's run_timeout
+  max_runtime_seconds: 86400
+  # The launcher reports a transient API error as an unhealthy worker, which
+  # fails the run, so ask less often than the default 120s
+  poll_interval_seconds: 600
+
 # GCS compute log manager
 compute_logs:
   module: dagster_gcp.gcs.compute_log_manager
