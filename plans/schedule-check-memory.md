@@ -1,9 +1,10 @@
 ---
-status: in-progress
+status: done
 depends: []
 specs:
   - specs/architecture.md
 issues: []
+pr: 137
 ---
 
 # Plan: Keep the schedule check inside its memory, and one feed from stopping the rest
@@ -39,12 +40,12 @@ on failed runs; `gtfs_schedule_ingest`, which already runs once per feed.
 
 ## Validation
 
-- [ ] Digests are the same on 0.2.1 and 0.5.1 for at least three real feeds, the
+- [x] Digests are the same on 0.2.1 and 0.5.1 for at least three real feeds, the
       current Chicago (CTA) feed among them
-- [ ] A real run of the job on the three largest feeds stays under the run
+- [x] A real run of the job on the three largest feeds stays under the run
       worker's 4 GiB
-- [ ] With less memory than the CTA feed needs, the check loses only that feed
-- [ ] `ruff check`, `ruff format --check`, `mypy` and `pytest` pass
+- [x] With less memory than the CTA feed needs, the check loses only that feed
+- [x] `ruff check`, `ruff format --check`, `mypy` and `pytest` pass
 - [ ] Post-deploy: the check succeeds, ingest runs follow, and new
       `metadata.json` objects appear under `schedules/`
 
@@ -55,3 +56,23 @@ on failed runs; `gtfs_schedule_ingest`, which already runs once per feed.
   already did. An alert should read that key.
 - **`polars` is a new dependency.** `gtfs-digester` imports it, which adds to
   the code server's import time (§ Components, the 30-second limit).
+
+## Notes
+
+- Cause: CTA republished its feed on December 16 with 5,933,500 `stop_times`
+  rows, up from 3,161,340. Its digest alone peaked at 4,469 MiB on 0.2.1, over
+  the run worker's 4 GiB. On 0.5.1 it peaks at 2,530 MiB.
+- Digests matched on both versions for four archives: NYCT Brooklyn bus, SEPTA
+  bus, and the December 7 and current CTA feeds.
+- The job on three real feeds, under a hard limit on all its processes together:
+  at 4,096 MiB it peaked at 2,797 MiB and succeeded; at 2,400 MiB only the CTA
+  digest was killed, and the feeds before and after it were digested.
+- Raising the run worker's memory to 8Gi in `tf/dagster.tf` stays an option if a
+  feed outgrows this. It would apply to every run.
+- `polars` adds about 0.26 seconds locally to importing the definitions. Not
+  measured on Cloud Run.
+
+## Follow-ups
+
+- Issue [#136](https://github.com/JarvusInnovations/gtfs-realtime-archiver/issues/136):
+  alert on failed runs, and on feeds that stay in `failed_partition_keys`.
