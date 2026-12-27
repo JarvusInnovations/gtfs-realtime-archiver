@@ -11,6 +11,7 @@ history live in [DESIGN.md](../DESIGN.md); this file declares what must be true.
 | **Dagster pipeline** (`src/dagster_pipeline/`) | Dagster on Cloud Run (webserver, daemon, code server, per-run worker Jobs) | Compact raw protobuf into daily parquet, maintain feed metadata, publish inventories, ingest GTFS Schedule feeds. See [behaviors/compaction.md](behaviors/compaction.md). |
 | **Protobuf bucket** (`gs://protobuf.gtfsrt.io`) | GCS, private | Raw snapshots + `.meta` sidecars, Hive-partitioned; deleted at 365 days, no storage-class tiering. |
 | **Parquet bucket** (`gs://parquet.gtfsrt.io`) | GCS, **public read**, CORS-open for GET/HEAD | All published artifacts (parquet tables, inventories, schedule extracts); kept indefinitely (Nearline @90d, Coldline @180d). See [behaviors/published-artifacts.md](behaviors/published-artifacts.md). |
+| **Usage logs bucket** (`gs://gtfs-archiver-usage-logs`) | GCS, private | Per-request usage logs of the parquet bucket, deleted after 90 days. See [behaviors/published-artifacts.md](behaviors/published-artifacts.md#usage-logging-and-download-alert). |
 | **BigQuery external tables** (`tf/bigquery.tf`) | BigQuery over the parquet bucket | SQL access to the parquet tables without ingestion. |
 | **gtfsrt.io site** (`site/`) | GitHub Pages | Static single-page site rendering `inventory.json` on each load. |
 

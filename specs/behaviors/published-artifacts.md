@@ -173,12 +173,27 @@ URL (`~` prefix for `http://`).
 | --- | --- | --- |
 | `protobuf.gtfsrt.io` | private | delete at 365 days; **no storage-class tiering** (per-object transition ops would cost ~9× the storage) |
 | `parquet.gtfsrt.io` | public read (`allUsers`), CORS `*` for GET/HEAD | Nearline @90d, Coldline @180d, **never deleted** |
+| `gtfs-archiver-usage-logs` | private, public access prevention enforced | delete at 90 days (`usage_logs_retention_days`), no soft delete |
 
 Raw retention is an implicit contract: any consumer's lookback expectation
 beyond 365 days can only be served by parquet, and re-materialization can only
 backfill parquet columns while raw is alive
 ([principle](../principles.md#derived-data-outlives-raw); details in
 [compaction.md](compaction.md#re-materialization-and-overwrite-semantics)).
+
+## Usage logging and download alert
+
+- Every request to the parquet bucket, anonymous reads included, is recorded
+  through Cloud Storage usage logs, delivered to the usage logs bucket. Not
+  Cloud Audit Logs, because they never record access granted through `allUsers`.
+- The logs hold requester IP addresses, so the usage logs bucket is never
+  public and its logs are deleted after a fixed retention period.
+- An alert opens when the parquet bucket sends more than
+  `download_alert_threshold_gib` within a rolling
+  `download_alert_window_hours` (defaults: 500 GiB in 24 hours). The count is
+  every byte the bucket sends, internal reads included.
+- Logging and the alert never limit, delay or block a download. Consumers see
+  no change.
 
 ## Principles
 
