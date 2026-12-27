@@ -4,6 +4,7 @@ depends: []
 specs:
   - specs/behaviors/published-artifacts.md
 issues: []
+pr: 134
 ---
 
 # Plan: Let the download alert notify a Slack channel
