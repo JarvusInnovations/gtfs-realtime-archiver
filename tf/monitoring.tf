@@ -67,5 +67,8 @@ resource "google_monitoring_alert_policy" "parquet_download_volume" {
     EOT
   }
 
-  depends_on = [google_project_iam_member.github_actions_alert_policy_editor]
+  depends_on = [
+    google_project_iam_member.github_actions_alert_policy_editor,
+    google_project_iam_member.github_actions_notification_channel_viewer,
+  ]
 }
