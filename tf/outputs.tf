@@ -28,6 +28,11 @@ output "parquet_bucket_url" {
   value       = google_storage_bucket.parquet.url
 }
 
+output "usage_logs_bucket_name" {
+  description = "Name of the private GCS bucket holding the parquet bucket's usage logs"
+  value       = google_storage_bucket.usage_logs.name
+}
+
 output "service_account_email" {
   description = "Email of the service account"
   value       = google_service_account.archiver.email
