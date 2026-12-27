@@ -130,7 +130,8 @@ gtfs-realtime-archiver/
 │   └── __init__.py
 ├── tf/                     # OpenTofu/Terraform for Cloud Run
 │   ├── main.tf             # Cloud Run service (archiver)
-│   ├── storage.tf          # GCS buckets with lifecycle
+│   ├── storage.tf          # GCS buckets with lifecycle, parquet bucket usage logs
+│   ├── monitoring.tf       # Download volume alert on the public parquet bucket
 │   ├── iam.tf              # Archiver service account and permissions
 │   ├── dagster.tf          # Dagster module instantiation (project wiring via extra_env/grants);
 │   │                       # the module itself is consumed from the Terraform Registry:

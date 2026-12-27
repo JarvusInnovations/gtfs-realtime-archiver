@@ -387,6 +387,71 @@ always-on instance, for the lowest cost floor with a single code location). See
 "Deployment Topologies" in `.claude/CLAUDE.md` for constraints and cost
 break-even details.
 
+## Public bucket usage
+
+`parquet.gtfsrt.io` is served straight from a public Cloud Storage bucket.
+Two things in `tf/` show how it is used. Neither limits a download, and Google
+Cloud has no hard spending cap. A CDN, rate limiting, requester-pays access or
+an automatic cutoff would be stronger options for future work.
+
+**Usage logs** (`tf/storage.tf`): Cloud Storage writes a CSV row for every
+request, anonymous ones included, to the private bucket
+`gs://gtfs-archiver-usage-logs`. Each row has the time, requester IP, user
+agent, host, object, status and bytes sent. Logs usually arrive 15 minutes
+after the end of each hour, but can be hours late, and Google does not guarantee
+that they are complete. Because they hold IP addresses, they are deleted after
+90 days (`usage_logs_retention_days`). Keep local copies no longer than you need
+them.
+
+**Download alert** (`tf/monitoring.tf`): a Cloud Monitoring alert opens when the
+bucket sends more than 500 GiB in a rolling 24 hours, about a quarter of the
+archive in December 2026. Change it with `download_alert_threshold_gib` and
+`download_alert_window_hours`. The count includes the project's own reads, such
+as pipeline jobs and BigQuery queries.
+
+The alert notifies nobody until a channel is set. Either variable works:
+
+- `alert_notification_channel_ids`: existing Cloud Monitoring channels.
+- `alert_email_address`: creates an email channel. Never commit an address.
+
+Releases run `tofu apply` with only the variables listed in
+`.github/workflows/deploy.yaml`. A channel set only in a local apply is removed
+by the next release, so commit the channel ID as the variable's default or pass
+the variable in that workflow.
+
+### Who downloaded how much
+
+With read access to the log bucket, copy the days you need (the date in a log's
+name is UTC) and total them with [DuckDB](https://duckdb.org):
+
+```bash
+mkdir -p usage-logs
+gcloud storage cp "gs://gtfs-archiver-usage-logs/parquet.gtfsrt.io_usage_2026_12_*" usage-logs/
+```
+
+```sql
+SELECT
+  c_ip,
+  cs_user_agent,
+  count(*) AS requests,
+  round(sum(sc_bytes) / 1024 ** 3, 2) AS gib_sent,
+  to_timestamp(min(time_micros) / 1e6) AS first_seen,
+  to_timestamp(max(time_micros) / 1e6) AS last_seen
+FROM (
+  -- Google may deliver a row twice
+  SELECT DISTINCT ON (s_request_id) *
+  FROM read_csv('usage-logs/*_usage_*', header = true, union_by_name = true,
+                types = {'time_micros': 'BIGINT', 'sc_bytes': 'BIGINT'})
+)
+WHERE to_timestamp(time_micros / 1e6) >= now() - INTERVAL 7 DAY
+GROUP BY ALL
+ORDER BY gib_sent DESC
+LIMIT 20;
+```
+
+Group by `cs_object` instead to see what was downloaded. Google documents
+[every field, and how to load the logs into BigQuery](https://cloud.google.com/storage/docs/access-logs).
+
 ## Dashboards
 
 `dashboards/` holds temporary local analysis dashboards. Currently:

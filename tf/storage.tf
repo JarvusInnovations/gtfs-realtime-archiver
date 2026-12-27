@@ -70,6 +70,13 @@ resource "google_storage_bucket" "parquet" {
   versioning {
     enabled = false
   }
+
+  # One CSV row per request, including anonymous public reads. Cloud Audit Logs
+  # are not an alternative: they never record access granted through allUsers.
+  logging {
+    log_bucket        = google_storage_bucket.usage_logs.name
+    log_object_prefix = var.parquet_bucket_name
+  }
 }
 
 # Public read access for parquet bucket
@@ -77,4 +84,36 @@ resource "google_storage_bucket_iam_member" "parquet_public_read" {
   bucket = google_storage_bucket.parquet.name
   role   = "roles/storage.objectViewer"
   member = "allUsers"
+}
+
+# Usage logs for the parquet bucket. Private, with bounded retention, because
+# each row holds a requester's IP address.
+resource "google_storage_bucket" "usage_logs" {
+  name     = var.usage_logs_bucket_name
+  location = var.bucket_location # Log delivery requires the logged bucket's location
+  project  = var.project_id
+
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+
+  lifecycle_rule {
+    condition {
+      age = var.usage_logs_retention_days
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
+  # No soft delete: it would keep expired logs past the retention period
+  soft_delete_policy {
+    retention_duration_seconds = 0
+  }
+}
+
+# Cloud Storage delivers usage logs as this Google-owned group
+resource "google_storage_bucket_iam_member" "usage_logs_delivery" {
+  bucket = google_storage_bucket.usage_logs.name
+  role   = "roles/storage.objectCreator"
+  member = "group:cloud-storage-analytics@google.com"
 }
