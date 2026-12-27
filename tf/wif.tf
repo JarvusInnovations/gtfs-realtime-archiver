@@ -148,3 +148,19 @@ resource "google_project_iam_member" "github_actions_iap_admin" {
   role    = "roles/iap.admin"
   member  = "serviceAccount:${google_service_account.github_actions.email}"
 }
+
+# Monitoring AlertPolicy Editor - manage alert policies
+resource "google_project_iam_member" "github_actions_alert_policy_editor" {
+  project = var.project_id
+  role    = "roles/monitoring.alertPolicyEditor"
+  member  = "serviceAccount:${google_service_account.github_actions.email}"
+}
+
+# Monitoring NotificationChannel Editor - manage the optional email channel
+resource "google_project_iam_member" "github_actions_notification_channel_editor" {
+  count = local.create_alert_email_channel ? 1 : 0
+
+  project = var.project_id
+  role    = "roles/monitoring.notificationChannelEditor"
+  member  = "serviceAccount:${google_service_account.github_actions.email}"
+}

@@ -156,3 +156,56 @@ variable "archiver_domain" {
   type        = string
   default     = "archiver.gtfsrt.io"
 }
+
+# Public bucket usage logs and download alert
+variable "usage_logs_bucket_name" {
+  description = "Name of the private GCS bucket that receives the parquet bucket's usage logs"
+  type        = string
+  default     = "gtfs-archiver-usage-logs"
+}
+
+variable "usage_logs_retention_days" {
+  description = "Days to keep usage logs, which hold requester IP addresses, before deleting them"
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.usage_logs_retention_days >= 1 && floor(var.usage_logs_retention_days) == var.usage_logs_retention_days
+    error_message = "usage_logs_retention_days must be a whole number of at least 1."
+  }
+}
+
+variable "download_alert_threshold_gib" {
+  description = "Alert when the parquet bucket sends more than this many GiB within the window. The default is about a quarter of the archive's size in December 2026; raise it as the archive or its normal use grows."
+  type        = number
+  default     = 500
+
+  validation {
+    condition     = var.download_alert_threshold_gib > 0
+    error_message = "download_alert_threshold_gib must be greater than 0."
+  }
+}
+
+variable "download_alert_window_hours" {
+  description = "Rolling window for the download alert, in hours. Cloud Monitoring allows at most 25."
+  type        = number
+  default     = 24
+
+  validation {
+    condition     = var.download_alert_window_hours >= 1 && var.download_alert_window_hours <= 25 && floor(var.download_alert_window_hours) == var.download_alert_window_hours
+    error_message = "download_alert_window_hours must be a whole number from 1 to 25."
+  }
+}
+
+variable "alert_notification_channel_ids" {
+  description = "Existing Cloud Monitoring notification channels to notify, as projects/PROJECT/notificationChannels/ID"
+  type        = list(string)
+  default     = []
+}
+
+variable "alert_email_address" {
+  description = "Email address to notify. Creates an email notification channel when set."
+  type        = string
+  default     = null
+  sensitive   = true
+}
