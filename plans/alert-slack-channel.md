@@ -32,7 +32,9 @@ it in Slack; passing `alert_email_address` through releases.
    from the Actions variable `ALERT_NOTIFICATION_CHANNEL_IDS`, or `[]` when it is
    unset. The apply step uses the saved plan.
 2. `tf/variables.tf`: reject a malformed channel name at plan time.
-3. README: the steps to create the channel and set the variable.
+3. `tf/wif.tf`: let the deployer read notification channels when any are given.
+   Its alert policy role does not include that permission.
+4. README: the steps to create the channel and set the variable.
 
 ## Validation
 
@@ -46,6 +48,9 @@ it in Slack; passing `alert_email_address` through releases.
 
 - **The channel must exist before the release that names it.** Otherwise the
   apply fails on the alert policy.
+- **The deployer may gain the read role in the apply that first needs it**, and
+  IAM changes can take minutes. If that apply fails, run the deploy again.
+  Whether Cloud Monitoring checks the permission at all is not confirmed.
 
 ## Notes
 
