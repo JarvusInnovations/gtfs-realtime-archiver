@@ -19,10 +19,8 @@ All infrastructure is declared in `tf/` (OpenTofu); releases deploy images by
 running `tofu apply` with image variables derived from the release tag.
 
 The Dagster code server must answer its gRPC health check within 30 seconds of
-container start, with margin. Cloud Run gave up on a revision whose first
-30-second probe attempt expired, although the probe allows three. The release's
-deploy then fails and the previous revision keeps serving. Work done while
-importing `dagster_pipeline.definitions` counts against that limit.
+container start, or the release's deploy fails. Work done while importing
+`dagster_pipeline.definitions` counts against that limit.
 
 ## Data flow
 
