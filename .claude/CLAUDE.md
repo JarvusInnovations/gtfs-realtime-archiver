@@ -123,6 +123,7 @@ gtfs-realtime-archiver/
 │   └── dagster_pipeline/   # Data processing pipeline
 │       ├── definitions.py  # Dagster definitions entry point
 │       ├── geoparquet_status.py # Read-only GeoParquet stamp coverage CLI
+│       ├── schedule_digest.py # Digests one schedule zip in a child process
 │       └── defs/           # Pipeline definitions
 ├── tests/                  # pytest test suite
 │   ├── conftest.py         # Shared fixtures
