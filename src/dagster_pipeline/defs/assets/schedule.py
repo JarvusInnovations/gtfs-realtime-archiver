@@ -33,6 +33,7 @@ from dagster_pipeline.defs.assets.geoparquet import (
     stamp_metadata,
 )
 from dagster_pipeline.defs.resources import GCSResource, SecretManagerResource
+from dagster_pipeline.schedule_digest import digest_zip_in_subprocess
 from gtfs_rt_archiver.config import flatten_agencies
 from gtfs_rt_archiver.models import AgenciesFileConfig, AuthConfig, AuthType
 
@@ -94,6 +95,20 @@ def _download_schedule(url: str, auth: AuthConfig | None, timeout: int = 60) -> 
     resp = requests.get(url, headers=headers, params=params, timeout=timeout)
     resp.raise_for_status()
     return bytes(resp.content)
+
+
+def _fetch_and_digest(url: str, auth: AuthConfig | None) -> tuple[str, str]:
+    """Download a schedule zip and return (sha256 of the zip, fingerprint).
+
+    The zip is held only for the duration of the call, and the parsed tables
+    only in the digest's own process.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        zip_path = Path(tmp) / "schedule.zip"
+        zip_path.write_bytes(_download_schedule(url, auth))
+        with zip_path.open("rb") as f:
+            source_sha256 = hashlib.file_digest(f, "sha256").hexdigest()
+        return source_sha256, digest_zip_in_subprocess(zip_path)
 
 
 COMMIT_MARKER = "metadata.json"
@@ -168,9 +183,13 @@ def gtfs_schedule_check(
 
     For each unique schedule_url in agencies.yaml:
     1. Download the zip
-    2. Run gtfs-digester to compute fingerprint
+    2. Run gtfs-digester to compute fingerprint, in a process of its own
     3. Check if this fingerprint already exists in the parquet bucket
     4. If new: register the URL as a dynamic partition (if not already) and record the discovery
+
+    A feed that cannot be downloaded or digested, including one whose digest
+    runs out of memory, is counted and named in the metadata. The others are
+    still checked (specs/architecture.md § Orchestration model).
     """
     config = _load_agencies_config(secret_manager)
     url_auth = _resolve_schedule_auth(config, secret_manager, context)
@@ -180,7 +199,7 @@ def gtfs_schedule_check(
 
     new_feeds: list[dict[str, str]] = []
     unchanged = 0
-    errors = 0
+    failed_partition_keys: list[str] = []
 
     for url in unique_urls:
         b64 = encode_base64url(url)
@@ -188,12 +207,7 @@ def gtfs_schedule_check(
         partition_key = url_to_partition_key(url)
 
         try:
-            auth = url_auth[url]
-            zip_bytes = _download_schedule(url, auth)
-            source_sha256 = hashlib.sha256(zip_bytes).hexdigest()
-
-            archive = GTFSArchive.from_zip(zip_bytes)
-            fp = archive.fingerprint.root_hash
+            source_sha256, fp = _fetch_and_digest(url, url_auth[url])
 
             if version_exists(base_path, fp):
                 context.log.debug(f"Unchanged: {url} -> {fp[:24]}...")
@@ -220,13 +234,13 @@ def gtfs_schedule_check(
 
         except Exception as e:
             context.log.error(f"Error checking {url}: {e}")
-            errors += 1
+            failed_partition_keys.append(partition_key)
 
     result: dict[str, Any] = {
         "urls_checked": len(unique_urls),
         "new_feeds": len(new_feeds),
         "unchanged": unchanged,
-        "errors": errors,
+        "errors": len(failed_partition_keys),
         "new_feed_details": new_feeds,
     }
 
@@ -238,8 +252,9 @@ def gtfs_schedule_check(
             "urls_checked": len(unique_urls),
             "new_feeds": len(new_feeds),
             "unchanged": unchanged,
-            "errors": errors,
+            "errors": len(failed_partition_keys),
             "new_partition_keys": dg.MetadataValue.json(new_partition_keys),
+            "failed_partition_keys": dg.MetadataValue.json(failed_partition_keys),
         },
     )
 
