@@ -77,6 +77,12 @@ agencies.yaml (Secret Manager) ──▶ feeds_metadata ──▶ feeds.parquet 
 - **GTFS Schedule**: `gtfs_schedule_check` runs daily at 05:00 UTC; a sensor
   triggers `gtfs_schedule_ingest` runs (partitioned by schedule URL, same
   stripped-URL key format) only for URLs whose feed fingerprint is new.
+  - One feed never costs the others their check. A feed that cannot be
+    downloaded or digested, including one whose digest runs out of memory, is
+    named in the check's metadata (`failed_partition_keys`), and every other
+    feed is still checked and ingested that day.
+  - The check holds one feed at a time, so its peak memory depends on the
+    largest feed, not on how many there are.
 
 ## Foundational decisions
 
