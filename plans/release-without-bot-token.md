@@ -1,10 +1,10 @@
 ---
-status: in-progress
+status: done
 depends: []
 specs:
   - specs/architecture.md
 issues: []
-pr:
+pr: 142
 ---
 
 # Plan: Release without a bot token
@@ -40,10 +40,10 @@ changes; publishing a release to test this.
 
 - [x] `actionlint` passes
 - [x] Each trigger path read through, with the result in the pull request
-- [ ] Setting *Allow GitHub Actions to create and approve pull requests* is on
-- [ ] Next release: one Deploy run, event `workflow_dispatch`, at the new tag,
+- [ ] Post-merge: setting *Allow GitHub Actions to create and approve pull requests* is on
+- [ ] Post-deploy, next release: one Deploy run, event `workflow_dispatch`, at the new tag,
       and it deploys that version
-- [ ] Next push to `develop` after that release opens a new Release PR
+- [ ] Post-deploy: next push to `develop` after that release opens a new Release PR
 
 ## Risks / unknowns
 
