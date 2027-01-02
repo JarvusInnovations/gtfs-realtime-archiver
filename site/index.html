@@ -130,6 +130,21 @@ http://protobuf.gtfsrt.io/&lt;feed_type&gt;/date=&lt;date&gt;/hour={ISO_HOUR}/ba
         The <code>base64url</code> partition is a URL-safe base64 encoding (no padding) of the feed URL.
         Use the inventory table above to find feed URLs and their encoded values.
       </p>
+
+      <h3 id="bulk-copies">Copying in Bulk</h3>
+      <p>
+        Both buckets are in Google Cloud's <code>us-central1</code> region (Iowa).
+        If you plan to copy a large part of the archive, please run the copy from inside that region,
+        for example from a Compute Engine VM in <code>us-central1</code>:
+      </p>
+      <pre><code id="example-bulk"># From a machine in us-central1
+gcloud storage rsync --recursive \
+  gs://parquet.gtfsrt.io/&lt;feed_type&gt;/ ./&lt;feed_type&gt;/</code></pre>
+      <p>
+        Transfers within the region cost this project nothing. Downloads to anywhere else are billed
+        to the project for every gigabyte, and a few large copies can use up the budget that keeps
+        the archive public. Queries that read a few files at a time are fine from anywhere.
+      </p>
     </section>
 
     <section id="sandbox" class="section">
