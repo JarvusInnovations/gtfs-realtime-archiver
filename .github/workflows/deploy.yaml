@@ -143,8 +143,8 @@ jobs:
     needs: [build-archiver, build-dagster]
     runs-on: ubuntu-latest
     # Only deploy non-prerelease releases. A dispatched run has no release event,
-    # so its prereleases are recognized by their tag (v1.2.3-rc.1).
-    if: ${{ !github.event.release.prerelease && !contains(inputs.release-tag, '-') }}
+    # so prereleases are also recognized by their tag (v1.2.3-rc.1).
+    if: ${{ !github.event.release.prerelease && !contains(github.ref_name, '-') }}
 
     permissions:
       contents: read
