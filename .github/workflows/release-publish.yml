@@ -5,6 +5,12 @@ on:
     branches: [ main ]
     types: [ closed ]
 
+# GitHub starts no `on: release` workflow for a release made with the built-in
+# token, so the action starts deploy.yaml by name, at the new tag.
+permissions:
+  contents: write # create the tag and release
+  actions: write  # start deploy.yaml
+
 jobs:
   release-publish:
 
@@ -13,4 +19,5 @@ jobs:
 
     - uses: JarvusInnovations/infra-components@channels/github-actions/release-publish/latest
       with:
-        github-token: ${{ secrets.BOT_GITHUB_TOKEN }}
+        github-token: ${{ github.token }}
+        dispatch-workflows: deploy.yaml
