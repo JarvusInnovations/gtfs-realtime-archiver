@@ -1,8 +1,17 @@
 name: Deploy
 
+# release-publish.yml starts this with workflow_dispatch, at the release's tag,
+# because a release made with the built-in token does not fire `on: release`.
+# A release that a person publishes by hand still does.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 'Release tag to deploy, e.g. v1.2.3. Run the workflow from this same tag.'
+        required: true
+        type: string
 
 # Prevent concurrent deployments
 concurrency:
@@ -17,10 +26,25 @@ env:
   GCS_BUCKET_RT_PROTOBUF: protobuf.gtfsrt.io
   GCS_BUCKET_RT_PARQUET: parquet.gtfsrt.io
   SERVICE_NAME: gtfs-rt-archiver
+  RELEASE_TAG: ${{ inputs.release-tag || github.event.release.tag_name }}
 
 jobs:
+  # The code, the image tags and the deployed version must all come from one tag
+  check-ref:
+    name: Check Release Tag
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check that the run is at its release tag
+        run: |
+          if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::This run is at $GITHUB_REF, not at tag $RELEASE_TAG. Start it with: gh workflow run deploy.yaml --ref $RELEASE_TAG -f release-tag=$RELEASE_TAG"
+            exit 1
+          fi
+
   build-archiver:
     name: Build and Push Archiver Container
+    needs: [check-ref]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -66,6 +90,7 @@ jobs:
 
   build-dagster:
     name: Build and Push Dagster Containers
+    needs: [check-ref]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,8 +142,9 @@ jobs:
     name: Deploy to Cloud Run
     needs: [build-archiver, build-dagster]
     runs-on: ubuntu-latest
-    # Only deploy non-prerelease releases
-    if: ${{ !github.event.release.prerelease }}
+    # Only deploy non-prerelease releases. A dispatched run has no release event,
+    # so prereleases are also recognized by their tag (v1.2.3-rc.1).
+    if: ${{ !github.event.release.prerelease && !contains(github.ref_name, '-') }}
 
     permissions:
       contents: read
@@ -164,7 +190,7 @@ jobs:
         id: version
         run: |
           # Release tag is like v1.2.3
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="$RELEASE_TAG"
           # Remove 'v' prefix if present
           VERSION="${VERSION#v}"
           # Lowercase the repository name (GHCR normalizes to lowercase)

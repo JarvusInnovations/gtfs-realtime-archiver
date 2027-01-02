@@ -10,11 +10,16 @@ The gtfs-realtime-archiver uses an automated develop → main release PR workflo
 ## Flow
 
 1. All work goes to `develop` branch
-2. An automated GitHub Action creates/updates a draft release PR (develop → main) with an auto-incremented version
+2. An automated GitHub Action creates/updates a release PR (develop → main) with an auto-incremented version
 3. The PR has a comment with a changelog of all commits since last release
 4. Before merging, update the PR description with release notes and optionally bump the version in the PR title
 5. Merge the PR
-6. Create a GitHub release tag — this triggers the deploy workflow
+6. The `Release: Publish PR` workflow creates the tag and release, then starts the deploy workflow at that tag
+
+The workflows use GitHub's built-in token, so there is no token secret to keep or renew. Two things follow from that:
+
+- The repository setting **Allow GitHub Actions to create and approve pull requests** (Settings → Actions → General) must be on, or the prepare workflow cannot open the release PR.
+- GitHub starts nothing from a release the built-in token made. `release-publish.yml` therefore names `deploy.yaml` under `dispatch-workflows`. A new workflow that must run after a release has to be added there, with a `workflow_dispatch` trigger that takes a `release-tag` input.
 
 ## Step-by-step
 
@@ -86,11 +91,13 @@ Version bumping guidelines:
 
 ### 6. Verify CI passes
 
-The CI workflow runs on every push to the PR. Wait for the checks on the latest commit to pass — one of the in-flight actions from step 1 will be the CI run for the most recent push.
+The CI workflow runs on every push to develop, and its results show on the PR. Wait for the checks on the latest commit to pass — one of the in-flight actions from step 1 will be the CI run for the most recent push.
 
 ```bash
 gh pr checks {PR_NUMBER} --repo JarvusInnovations/gtfs-realtime-archiver
 ```
+
+`Release: Validate PR` checks the title. When the PR is first opened, GitHub holds that run for approval because a workflow opened the PR. Editing the title or body in step 5 starts a fresh run without approval; selecting **Approve workflows to run** on the PR releases the held one.
 
 All checks must pass before merging. If there are failures, fix on develop and push — the PR updates automatically.
 
@@ -100,19 +107,27 @@ Do NOT merge the PR yourself. Tell the user it's ready and let them merge.
 
 ### 8. After merge — watch the automated release + deploy
 
-A GitHub Action automatically creates a release tag after the PR merges to main, which triggers the deploy workflow. Watch both:
+After the PR merges to main, `Release: Publish PR` creates the tag and release and starts `Deploy` at the tag. Watch both:
 
 ```bash
 # Watch the release creation action
-gh run list --repo JarvusInnovations/gtfs-realtime-archiver --limit 5
-# Find the "Release: Publish" or similar workflow and watch it
+gh run list --repo JarvusInnovations/gtfs-realtime-archiver --workflow release-publish.yml --limit 1
 
-# Then watch the deploy workflow that it triggers
-gh run list --repo JarvusInnovations/gtfs-realtime-archiver --limit 5 --branch main
+# Then watch the deploy it starts: event workflow_dispatch, branch v{X.Y.Z}
+gh run list --repo JarvusInnovations/gtfs-realtime-archiver --workflow deploy.yaml --limit 1
 gh run watch {DEPLOY_RUN_ID} --repo JarvusInnovations/gtfs-realtime-archiver
 ```
 
 The deploy workflow builds container images, pushes to GHCR + Artifact Registry, runs `tofu apply`, and verifies the health endpoint.
+
+If the release exists but no deploy run started, start it by hand. Do not re-run the publish job: it fails because the release exists.
+
+```bash
+gh workflow run deploy.yaml --repo JarvusInnovations/gtfs-realtime-archiver \
+  --ref v{X.Y.Z} -f release-tag=v{X.Y.Z}
+```
+
+If the publish job failed before creating the release (for example with a 403), publish the release by hand from `main`. A release made by a person starts the deploy by itself.
 
 ### 9. Verify and sync
 

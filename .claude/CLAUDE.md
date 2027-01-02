@@ -463,7 +463,8 @@ The module supports two topologies, selected via `dagster_deployment_mode`
 
 **Terraform image variables move with releases — never apply with stale ones**:
 
-The release workflow (`.github/workflows/deploy.yaml`) deploys by running
+The release workflow (`.github/workflows/deploy.yaml`, started at the release tag
+by `release-publish.yml`) deploys by running
 `tofu apply` with `-var` image values derived from the release tag. Terraform
 *is* the image mover, so the image fields deliberately have **no**
 `lifecycle ignore_changes` (that would silently break CI deploys). The corollary:
